@@ -1,0 +1,67 @@
+import express from 'express';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import { createCopilotRouter } from './server/copilot';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+async function startServer() {
+  const app = express();
+  const httpServer = http.createServer(app);
+  const port = process.env.PORT ? parseInt(process.argv[2] || process.env.PORT, 10) : 3000;
+  const isProd = process.env.NODE_ENV === 'production';
+  const hmrDisabled = process.env.DISABLE_HMR === 'true';
+
+  app.use(express.json({ limit: '4mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      app: 'DBM Avocats — Espace Cabinet',
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.use('/api/copilot', createCopilotRouter());
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : { server: httpServer },
+        watch: hmrDisabled ? null : {},
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (req, res, next) => {
+        if (req.path.startsWith('/api/')) {
+          next();
+          return;
+        }
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  httpServer.listen(port, '0.0.0.0', () => {
+    console.log(`[DBM Avocats] Serveur actif sur http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[DBM Avocats] Erreur démarrage serveur:', err);
+  process.exit(1);
+});

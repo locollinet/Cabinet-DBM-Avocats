@@ -1,0 +1,652 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bot,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  Mic,
+  MicOff,
+  RotateCcw,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { useCabinet } from '../../app/store';
+import { formatEur, formatHours } from '../../domain/legalRules';
+import { TIME_CATEGORY_LABELS, type TimeCategory } from '../../domain/types';
+import { generateLegalNoteDocxBlob, triggerBlobDownload } from '../../infra/docxExport';
+import { runOfflineCopilot } from './tools';
+import type {
+  CopilotActionCard,
+  CopilotCardMetric,
+  CopilotDraftDocument,
+  CopilotResponsePayload,
+} from './types';
+
+interface ChatMessage {
+  id: string;
+  role: 'user' | 'model';
+  text: string;
+  mode?: 'gemini' | 'offline';
+  modelUsed?: string;
+  metrics?: CopilotCardMetric[];
+  actionCards?: CopilotActionCard[];
+  draftDocument?: CopilotDraftDocument;
+  suggestedFollowUps?: string[];
+}
+
+function renderSimpleMarkdown(text: string): React.ReactNode {
+  return text.split('\n').map((line, i) => {
+    const parts = line.split(/(\*\*[^*]+\*\*|_[^_]+_|`[^`]+`)/g);
+    return (
+      <p key={i} className={line.trim() === '' ? 'h-2' : 'leading-relaxed'}>
+        {parts.map((part, j) => {
+          if (part.startsWith('**') && part.endsWith('**')) {
+            return (
+              <strong key={j} className="font-semibold text-[#02085A]">
+                {part.slice(2, -2)}
+              </strong>
+            );
+          }
+          if (part.startsWith('_') && part.endsWith('_')) {
+            return (
+              <em key={j} className="text-slate-600">
+                {part.slice(1, -1)}
+              </em>
+            );
+          }
+          if (part.startsWith('`') && part.endsWith('`')) {
+            return (
+              <code
+                key={j}
+                className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-[#02085A]"
+              >
+                {part.slice(1, -1)}
+              </code>
+            );
+          }
+          return <React.Fragment key={j}>{part}</React.Fragment>;
+        })}
+      </p>
+    );
+  });
+}
+
+export const CopilotDrawer: React.FC<{
+  isOpen: boolean;
+  onClose: () => void;
+}> = ({ isOpen, onClose }) => {
+  const {
+    state,
+    activeTab,
+    selectedDossierId,
+    officeFilter,
+    currentLawyerId,
+    addTimeEntriesBatch,
+  } = useCabinet();
+
+  const activeDossier = useMemo(
+    () => state.dossiers.find((d) => d.id === selectedDossierId) || null,
+    [state.dossiers, selectedDossierId]
+  );
+
+  const [input, setInput] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [geminiHealthy, setGeminiHealthy] = useState<boolean | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([
+    {
+      id: 'welcome',
+      role: 'model',
+      mode: 'offline',
+      text: `Bonjour. Je suis **DBM Copilot**, connecté en temps réel au portefeuille de **${state.dossiers.length} dossiers** (Paris, La Rochelle, Marseille).\n\n• **Dictée multi-dossiers** : dictez ou écrivez plusieurs pointages d’un coup, je vous propose chaque carte à valider.\n• **Contrôle déontologique RIN** : vérifiez un conflit d’intérêts avant d’ouvrir un dossier.\n• **Rédaction Word (.docx)** : demandez une note de provisionnement assureur, un dire à expert ou un courrier RPVA.`,
+    },
+  ]);
+
+  const recognitionRef = useRef<any>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    fetch('/api/health')
+      .then((r) => r.json())
+      .then((d) => setGeminiHealthy(Boolean(d?.geminiConfigured)))
+      .catch(() => setGeminiHealthy(false));
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [isOpen, messages, loading]);
+
+  const contextualSuggestions = useMemo(() => {
+    if (activeDossier) {
+      return [
+        `Rédige une note de provisionnement assureur sur ${activeDossier.code}`,
+        `Pointe 1h30 rédaction dire sur ${activeDossier.code}`,
+        `Rédige un projet de dire à expert pour ${activeDossier.code}`,
+        `Quel est l’encours et le prochain délai sur ${activeDossier.code} ?`,
+      ];
+    }
+    return [
+      'Pointe 2h dire sur DBM-26-001 et 1h30 assignation sur DBM-26-004',
+      'Quelles sont les échéances critiques des 10 prochains jours ?',
+      'Vérifie un conflit d’intérêts sur SNCF Réseau',
+      'Quels dossiers dépassent le seuil de facturation ?',
+    ];
+  }, [activeDossier]);
+
+  const sendPrompt = async (rawPrompt?: string) => {
+    const text = (rawPrompt ?? input).trim();
+    if (!text || loading) return;
+    if (!rawPrompt) setInput('');
+
+    const userMsg: ChatMessage = { id: `u-${Date.now()}`, role: 'user', text };
+    setMessages((prev) => [...prev, userMsg]);
+    setLoading(true);
+
+    try {
+      const history = messages
+        .filter((m) => m.id !== 'welcome')
+        .slice(-6)
+        .map((m) => ({ role: m.role, text: m.text }));
+
+      const res = await fetch('/api/copilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: text,
+          state,
+          activeTab,
+          selectedDossierId,
+          officeFilter,
+          currentLawyerId,
+          history,
+        }),
+      });
+
+      let data: CopilotResponsePayload;
+      if (res.ok) {
+        data = await res.json();
+      } else {
+        data = runOfflineCopilot({
+          prompt: text,
+          state,
+          selectedDossierId,
+          officeFilter,
+          currentLawyerId,
+        });
+      }
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `m-${Date.now()}`,
+          role: 'model',
+          text: data.text,
+          mode: data.mode,
+          modelUsed: data.modelUsed,
+          metrics: data.metrics,
+          actionCards: data.actionCards,
+          draftDocument: data.draftDocument,
+          suggestedFollowUps: data.suggestedFollowUps,
+        },
+      ]);
+    } catch {
+      const fallback = runOfflineCopilot({
+        prompt: text,
+        state,
+        selectedDossierId,
+        officeFilter,
+        currentLawyerId,
+      });
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `m-${Date.now()}`,
+          role: 'model',
+          text: fallback.text,
+          mode: 'offline',
+          metrics: fallback.metrics,
+          actionCards: fallback.actionCards,
+          draftDocument: fallback.draftDocument,
+          suggestedFollowUps: fallback.suggestedFollowUps,
+        },
+      ]);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const toggleDictation = () => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+      return;
+    }
+    const SpeechRec =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `err-mic-${Date.now()}`,
+          role: 'model',
+          mode: 'offline',
+          text: 'La dictée vocale native n’est pas disponible sur ce navigateur (utilisez Chrome/Safari ou saisissez directement votre dictée texte ci-dessous).',
+        },
+      ]);
+      return;
+    }
+    const rec = new SpeechRec();
+    rec.lang = 'fr-FR';
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onresult = (event: any) => {
+      const transcript = event.results?.[0]?.[0]?.transcript || '';
+      if (transcript) {
+        setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+      }
+    };
+    rec.onerror = () => setListening(false);
+    rec.onend = () => setListening(false);
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
+  };
+
+  const handleUpdateActionCard = (
+    messageId: string,
+    cardId: string,
+    patch: Partial<CopilotActionCard>
+  ) => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id !== messageId
+          ? m
+          : {
+              ...m,
+              actionCards: m.actionCards?.map((c) =>
+                c.id === cardId ? ({ ...c, ...patch } as CopilotActionCard) : c
+              ),
+            }
+      )
+    );
+  };
+
+  const handleCommitCard = (messageId: string, card: CopilotActionCard) => {
+    if (card.actionType !== 'time_entry' || card.status !== 'pending') return;
+    addTimeEntriesBatch([
+      {
+        dossierId: card.dossierId,
+        date: card.date,
+        category: card.category,
+        hours: card.hours,
+        description: card.description,
+      },
+    ]);
+    handleUpdateActionCard(messageId, card.id, { status: 'committed' });
+  };
+
+  const handleCommitAllInMessage = (messageId: string, cards: CopilotActionCard[]) => {
+    const pendingTime = cards.filter(
+      (c): c is Extract<CopilotActionCard, { actionType: 'time_entry' }> =>
+        c.actionType === 'time_entry' && c.status === 'pending'
+    );
+    if (pendingTime.length === 0) return;
+    addTimeEntriesBatch(
+      pendingTime.map((c) => ({
+        dossierId: c.dossierId,
+        date: c.date,
+        category: c.category,
+        hours: c.hours,
+        description: c.description,
+      }))
+    );
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id !== messageId
+          ? m
+          : {
+              ...m,
+              actionCards: m.actionCards?.map((c) =>
+                c.status === 'pending' ? { ...c, status: 'committed' } : c
+              ),
+            }
+      )
+    );
+  };
+
+  const handleDownloadDraftWord = async (draft: CopilotDraftDocument) => {
+    const dossier = state.dossiers.find((d) => d.id === draft.dossierId) || state.dossiers[0];
+    if (!dossier) return;
+    const author = state.lawyers.find((l) => l.id === currentLawyerId)?.name || 'Me Étienne Boyer';
+    const blob = await generateLegalNoteDocxBlob(draft.title, dossier, draft.content, author);
+    triggerBlobDownload(blob, `${dossier.code}_${draft.documentKind}.docx`);
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-[#02085A]/30 backdrop-blur-[2px]">
+      <div
+        className="flex h-full w-full max-w-xl flex-col bg-white shadow-2xl border-l border-slate-200"
+        role="dialog"
+        aria-label="DBM Copilot IA"
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between bg-[#02085A] px-5 py-4 text-white">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#B5945B]/20 border border-[#B5945B]/50 text-[#E5C98B]">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="font-serif text-lg font-semibold tracking-wide">DBM Copilot</h2>
+                <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-medium text-[#E5C98B]">
+                  <ShieldCheck className="h-3 w-3" />
+                  {geminiHealthy ? 'Gemini 3.8 Flash' : 'Moteur Déterministe'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-300">
+                {activeDossier
+                  ? `Contexte actif : ${activeDossier.code} (${activeDossier.clientName})`
+                  : 'Validation humaine requise avant toute écriture comptable'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMessages((prev) => [prev[0]])}
+              title="Réinitialiser la conversation"
+              className="rounded-lg p-2 text-slate-300 hover:bg-white/10 hover:text-white transition"
+            >
+              <RotateCcw className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fermer DBM Copilot"
+              className="rounded-lg p-2 text-slate-300 hover:bg-white/10 hover:text-white transition"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Messages */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 bg-[#F7F8FB]">
+          {messages.map((msg) => (
+            <div
+              key={msg.id}
+              className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+            >
+              <div
+                className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm shadow-xs ${
+                  msg.role === 'user'
+                    ? 'bg-[#02085A] text-white rounded-br-sm'
+                    : 'bg-white text-slate-800 border border-slate-200/80 rounded-bl-sm'
+                }`}
+              >
+                {msg.role === 'model' && (
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#B5945B]">
+                    <Bot className="h-3.5 w-3.5" />
+                    <span>
+                      DBM Copilot ·{' '}
+                      {msg.mode === 'gemini'
+                        ? msg.modelUsed || 'Gemini Flash'
+                        : 'Analyse Déterministe'}
+                    </span>
+                  </div>
+                )}
+                <div className={msg.role === 'user' ? 'text-white' : 'space-y-1'}>
+                  {msg.role === 'user' ? msg.text : renderSimpleMarkdown(msg.text)}
+                </div>
+
+                {/* Metrics */}
+                {msg.metrics && msg.metrics.length > 0 && (
+                  <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {msg.metrics.map((m, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-2"
+                      >
+                        <div className="text-[10px] uppercase tracking-wider text-slate-500">
+                          {m.label}
+                        </div>
+                        <div
+                          className={`font-mono text-sm font-semibold ${
+                            m.tone === 'red'
+                              ? 'text-rose-700'
+                              : m.tone === 'amber'
+                                ? 'text-amber-700'
+                                : m.tone === 'green'
+                                  ? 'text-emerald-700'
+                                  : 'text-[#02085A]'
+                          }`}
+                        >
+                          {m.value}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Action Cards (Human-in-the-loop) */}
+                {msg.actionCards && msg.actionCards.length > 0 && (
+                  <div className="mt-3 space-y-2.5 border-t border-slate-100 pt-3">
+                    {msg.actionCards.map((card) => {
+                      if (card.actionType !== 'time_entry') return null;
+                      return (
+                        <div
+                          key={card.id}
+                          className={`rounded-xl border p-3 transition ${
+                            card.status === 'committed'
+                              ? 'border-emerald-200 bg-emerald-50/60'
+                              : card.status === 'cancelled'
+                                ? 'border-slate-200 bg-slate-100/60 opacity-60'
+                                : 'border-[#B5945B]/40 bg-[#FDFBF7]'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <span className="inline-block rounded bg-[#02085A] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                                {card.dossierCode}
+                              </span>
+                              <span className="ml-2 text-xs font-medium text-slate-700">
+                                {TIME_CATEGORY_LABELS[card.category as TimeCategory]}
+                              </span>
+                            </div>
+                            <span className="font-mono text-xs font-semibold text-[#02085A]">
+                              {formatHours(card.hours)} · {formatEur(card.estimatedHT)}
+                            </span>
+                          </div>
+                          <p className="mt-1.5 text-xs text-slate-700">{card.description}</p>
+
+                          {card.status === 'pending' && (
+                            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                              <select
+                                value={card.dossierId}
+                                onChange={(e) => {
+                                  const nextD = state.dossiers.find((d) => d.id === e.target.value);
+                                  if (nextD) {
+                                    handleUpdateActionCard(msg.id, card.id, {
+                                      dossierId: nextD.id,
+                                      dossierCode: nextD.code,
+                                      dossierTitle: nextD.title,
+                                    });
+                                  }
+                                }}
+                                className="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                              >
+                                {state.dossiers.map((d) => (
+                                  <option key={d.id} value={d.id}>
+                                    {d.code}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => handleCommitCard(msg.id, card)}
+                                className="inline-flex items-center gap-1 rounded-md bg-[#02085A] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#015292]"
+                              >
+                                <Check className="h-3 w-3" /> Valider
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateActionCard(msg.id, card.id, { status: 'cancelled' })
+                                }
+                                className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100"
+                              >
+                                Ignorer
+                              </button>
+                            </div>
+                          )}
+
+                          {card.status === 'committed' && (
+                            <div className="mt-2 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                              <CheckCircle2 className="h-3.5 w-3.5" /> Enregistré au pointage
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {msg.actionCards.filter((c) => c.status === 'pending').length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleCommitAllInMessage(msg.id, msg.actionCards!)}
+                        className="w-full rounded-lg bg-[#02085A] py-2 text-xs font-semibold text-white hover:bg-[#015292] transition"
+                      >
+                        Valider tout le lot (
+                        {msg.actionCards.filter((c) => c.status === 'pending').length} lignes)
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Draft Legal Document */}
+                {msg.draftDocument && (
+                  <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                      <span className="text-xs font-semibold text-[#02085A]">
+                        {msg.draftDocument.title}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(msg.draftDocument!.content);
+                            setCopiedId(msg.draftDocument!.id);
+                            setTimeout(() => setCopiedId(null), 2000);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          {copiedId === msg.draftDocument.id ? (
+                            <Check className="h-3 w-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          {copiedId === msg.draftDocument.id ? 'Copié' : 'Copier'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadDraftWord(msg.draftDocument!)}
+                          className="inline-flex items-center gap-1 rounded-md bg-[#02085A] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#015292]"
+                        >
+                          <Download className="h-3 w-3" /> Word (.docx)
+                        </button>
+                      </div>
+                    </div>
+                    <pre className="mt-2 max-h-56 overflow-y-auto whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-700">
+                      {msg.draftDocument.content}
+                    </pre>
+                  </div>
+                )}
+
+                {msg.suggestedFollowUps && msg.suggestedFollowUps.length > 0 && (
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    {msg.suggestedFollowUps.map((s, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => sendPrompt(s)}
+                        className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] text-[#015292] hover:border-[#015292] hover:bg-blue-50/50 transition"
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+
+          {loading && (
+            <div className="flex items-center gap-2 text-xs text-slate-500">
+              <div className="h-2 w-2 animate-ping rounded-full bg-[#B5945B]" />
+              Analyse des dossiers DBM en cours...
+            </div>
+          )}
+          <div ref={endRef} />
+        </div>
+
+        {/* Contextual Quick Prompts */}
+        <div className="border-t border-slate-200 bg-white px-4 py-2.5">
+          <div className="mb-2 flex gap-1.5 overflow-x-auto pb-1">
+            {contextualSuggestions.map((s, i) => (
+              <button
+                key={i}
+                type="button"
+                onClick={() => sendPrompt(s)}
+                className="shrink-0 rounded-full border border-slate-200 bg-slate-50 px-3 py-1 text-[11px] font-medium text-slate-700 hover:border-[#02085A] hover:text-[#02085A] transition"
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendPrompt();
+            }}
+            className="flex items-center gap-2"
+          >
+            <button
+              type="button"
+              onClick={toggleDictation}
+              title={listening ? 'Arrêter la dictée' : 'Dictée vocale'}
+              className={`rounded-xl p-2.5 transition ${
+                listening
+                  ? 'bg-rose-600 text-white animate-pulse'
+                  : 'border border-slate-200 text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+            </button>
+            <input
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Dicter un pointage, vérifier un conflit RIN, rédiger une note..."
+              className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#02085A] focus:bg-white focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!input.trim() || loading}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#02085A] px-4 py-2.5 text-sm font-medium text-white hover:bg-[#015292] disabled:opacity-40 transition"
+            >
+              <Send className="h-4 w-4" />
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+};

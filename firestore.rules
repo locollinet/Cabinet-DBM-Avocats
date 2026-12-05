@@ -1,0 +1,886 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Cabinet DBM Avocats (Delrue Boyer Marien)
+// ===============================================================
+//
+// This security rules file assumes the following Firestore structure:
+//
+// 1. Collection: workspaces/{workspaceId}
+//    Document ID: workspace identifier (e.g. 'cabinet_dbm_workspace')
+//    Fields:
+//      - id: string (required, == workspaceId, 1..64 chars, immutable)
+//      - name: string (required, 1..150 chars)
+//      - firmCode: string (optional, 1..32 chars)
+//      - offices: list<string> (optional, <= 10 items)
+//      - allowedDomains: list<string> (optional, <= 10 items)
+//      - createdAt: timestamp (required, == request.time on create, immutable)
+//      - createdByUid: string (required, == request.auth.uid on create, immutable)
+//      - updatedAt: timestamp (optional, <= request.time)
+//      - updatedByUid: string (optional, == request.auth.uid)
+//
+// 2. Collection: workspaces/{workspaceId}/members/{memberUid}
+//    Document ID: Firebase Auth UID (contains PII: email, displayName)
+//    Fields:
+//      - uid: string (required, == memberUid, 1..128 chars, immutable)
+//      - workspaceId: string (required, == workspaceId, 1..64 chars, immutable)
+//      - email: string (required, valid email format, 3..254 chars)
+//      - displayName: string (required, 1..120 chars)
+//      - role: string (required, enum: 'associe' | 'collaborateur' | 'honoraire' | 'direction_financiere')
+//      - office: string (optional, enum: 'paris' | 'larochelle' | 'marseille' | 'all')
+//      - active: bool (required)
+//      - createdAt: timestamp (required, == request.time on create, immutable)
+//      - createdByUid: string (required, == request.auth.uid on create, immutable)
+//      - updatedAt: timestamp (optional, <= request.time)
+//      - updatedByUid: string (optional, == request.auth.uid)
+//
+// 3. Collection: workspaces/{workspaceId}/state/{docId}
+//    Document ID: state snapshot id (notably 'current')
+//    Fields (CabinetState synced via src/infra/firestoreSync.ts):
+//      - workspaceId: string (required, == workspaceId, 1..64 chars)
+//      - updatedByUid: string (required, == request.auth.uid, 1..128 chars)
+//      - updatedByEmail: string | null (optional, == request.auth.token.email if non-null)
+//      - cloudSyncedAt: timestamp (optional, == request.time)
+//      - dossiers: list (required, <= 1000 items)
+//      - lawyers: list (optional, <= 100 items)
+//      - events: list (optional, <= 5000 items)
+//      - timeEntries: list (optional, <= 10000 items)
+//      - expenses: list (optional, <= 10000 items)
+//      - carpaMovements: list (optional, <= 5000 items)
+//      - pieces: list (optional, <= 10000 items)
+//      - invoices: list (optional, <= 5000 items)
+//      - lastUpdatedAt: string (optional, ISO 8601 datetime, 10..64 chars)
+//
+// 4. Collection: workspaces/{workspaceId}/dossiers/{dossierId}
+//    Document ID: dossier identifier
+//    Fields:
+//      - id: string (required, == dossierId, 1..64 chars, immutable)
+//      - workspaceId: string (required, == workspaceId, 1..64 chars, immutable)
+//      - code: string (required, 1..32 chars, immutable)
+//      - title: string (required, 1..250 chars)
+//      - practiceArea: string (required, enum PracticeArea)
+//      - office: string (required, enum OfficeId: 'paris' | 'larochelle' | 'marseille')
+//      - status: string (required, enum DossierStatus)
+//      - leadPartnerId: string (required, 1..64 chars)
+//      - collaboratorId: string (required, 1..64 chars)
+//      - clientName: string (required, 1..200 chars)
+//      - clientReference: string (optional, 0..100 chars)
+//      - clientAddress: string (required, 1..500 chars)
+//      - insuredParty: string (optional, 0..200 chars)
+//      - coInsurers: list (required, <= 50 items)
+//      - adverseParties: list (required, <= 100 items)
+//      - experts: list (required, <= 50 items)
+//      - jurisdiction: string (required, 1..200 chars)
+//      - rgNumber: string (optional, 0..64 chars)
+//      - proceduralStage: string (required, 1..200 chars)
+//      - feeArrangement: string (required, enum: 'temps_passe' | 'forfait_etape' | 'mixte_resultat')
+//      - hourlyRateOverride: number (optional, 0..10000)
+//      - billingThresholdHT: number (required, 0..100000000)
+//      - stakeHT: number (required, 0..1000000000)
+//      - stakeHistory: list (required, <= 200 items)
+//      - openedAt: string (required, YYYY-MM-DD, immutable)
+//      - incidentDate: string (optional, YYYY-MM-DD)
+//      - summary: string (required, 0..5000 chars)
+//      - isPinned: bool (optional)
+//      - updatedByUid: string (required, == request.auth.uid)
+//      - createdAt: timestamp (optional, immutable)
+//      - createdByUid: string (optional, immutable)
+//      - updatedAt: timestamp (optional, <= request.time)
+//
+// 5. Collection: workspaces/{workspaceId}/invoices/{invoiceId}
+//    Document ID: invoice identifier
+//    Fields:
+//      - id: string (required, == invoiceId, 1..64 chars, immutable)
+//      - workspaceId: string (required, == workspaceId, 1..64 chars, immutable)
+//      - invoiceNumber: string (required, 1..64 chars, immutable)
+//      - dossierId: string (required, 1..64 chars, immutable)
+//      - dossierCode: string (required, 1..32 chars)
+//      - office: string (required, enum OfficeId)
+//      - issueDate: string (required, YYYY-MM-DD, immutable)
+//      - dueDate: string (required, YYYY-MM-DD)
+//      - recipientName: string (required, 1..200 chars)
+//      - recipientAddress: string (required, 1..500 chars)
+//      - recipientReference: string (optional, 0..100 chars)
+//      - sharePercentage: number (optional, 0..100)
+//      - isCoInsuranceSplit: bool (optional)
+//      - subject: string (required, 1..500 chars)
+//      - lines: list (required, 1..500 items)
+//      - honorairesHT: number (required, immutable)
+//      - fraisHT: number (required, immutable)
+//      - deboursNoVAT: number (required, immutable)
+//      - subtotalTaxableHT: number (required)
+//      - vatAmount: number (required, immutable)
+//      - totalTTC: number (required, immutable)
+//      - provisionDeducted: number (required)
+//      - netPayableTTC: number (required, immutable)
+//      - status: string (required, enum: 'emise' | 'payee' | 'en_retard' | 'annulee_par_avoir')
+//      - paidDate: string (optional, YYYY-MM-DD)
+//      - paymentMethod: string (optional, 0..100 chars)
+//      - isCreditNote: bool (optional, immutable)
+//      - relatedInvoiceId: string (optional, 1..64 chars, immutable)
+//      - creditReason: string (optional, 0..500 chars)
+//      - updatedByUid: string (required, == request.auth.uid)
+//      - createdAt: timestamp (optional, immutable)
+//      - createdByUid: string (optional, immutable)
+//      - updatedAt: timestamp (optional, <= request.time)
+//
+// 6. Collection: workspaces/{workspaceId}/carpa/{movementId}
+//    Document ID: CARPA movement identifier (financial audit trail)
+//    Fields:
+//      - id: string (required, == movementId, 1..64 chars, immutable)
+//      - workspaceId: string (required, == workspaceId, 1..64 chars, immutable)
+//      - dossierId: string (required, 1..64 chars, immutable)
+//      - dossierCode: string (required, 1..32 chars, immutable)
+//      - date: string (required, YYYY-MM-DD, immutable)
+//      - direction: string (required, enum: 'encaissement_tiers' | 'decaissement_beneficiaire' | 'prelevement_honoraires', immutable)
+//      - counterparty: string (required, 1..200 chars, immutable)
+//      - label: string (required, 1..500 chars, immutable)
+//      - amount: number (required, > 0 && <= 100000000, immutable)
+//      - carpaReference: string (required, 1..64 chars, immutable)
+//      - availabilityDate: string (required, YYYY-MM-DD, immutable)
+//      - status: string (required, enum: 'en_delai_bonne_fin' | 'disponible' | 'regle')
+//      - createdAt: timestamp (optional, == request.time on create, immutable)
+//      - createdByUid: string (optional, == request.auth.uid on create, immutable)
+//      - updatedAt: timestamp (optional, <= request.time)
+//      - updatedByUid: string (optional, == request.auth.uid)
+//
+// 7. Collection: workspaces/{workspaceId}/audit_logs/{logId}
+//    Document ID: audit log identifier (append-only)
+//    Fields:
+//      - id: string (required, == logId, 1..64 chars)
+//      - workspaceId: string (required, == workspaceId, 1..64 chars)
+//      - action: string (required, 1..80 chars)
+//      - entityType: string (required, enum)
+//      - entityId: string (required, 1..128 chars)
+//      - actorUid: string (required, == request.auth.uid)
+//      - actorEmail: string (optional, == request.auth.token.email)
+//      - summary: string (required, 1..1000 chars)
+//      - metadata: map (optional, <= 20 keys)
+//      - createdAt: timestamp (required, == request.time)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny for all paths not explicitly matched below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions — Authentication & Authorization
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isAuthenticated()
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true
+        && 'email' in request.auth.token
+        && request.auth.token.email is string;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.uid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data)
+        || request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data)
+        || request.resource.data.uid == resource.data.uid;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser()
+        && request.auth.token.email.matches('(?i)^locollinet@gmail\\.com$');
+    }
+
+    function isCabinetDomainUser() {
+      return isVerifiedUser()
+        && request.auth.token.email.matches('(?i).*@delrueboyermarien\\.com$');
+    }
+
+    function memberDocPath(workspaceId, uid) {
+      return /databases/$(database)/documents/workspaces/$(workspaceId)/members/$(uid);
+    }
+
+    function isRegisteredMember(workspaceId) {
+      return isVerifiedUser()
+        && exists(memberDocPath(workspaceId, request.auth.uid))
+        && (!('active' in get(memberDocPath(workspaceId, request.auth.uid)).data)
+            || get(memberDocPath(workspaceId, request.auth.uid)).data.active == true);
+    }
+
+    function isAuthorizedWorkspaceMember(workspaceId) {
+      return isBootstrapAdmin()
+        || isCabinetDomainUser()
+        || isRegisteredMember(workspaceId);
+    }
+
+    function isWorkspaceAdmin(workspaceId) {
+      return isBootstrapAdmin()
+        || (isCabinetDomainUser()
+            && 'role' in request.auth.token
+            && request.auth.token.role == 'associe')
+        || (isVerifiedUser()
+            && exists(memberDocPath(workspaceId, request.auth.uid))
+            && get(memberDocPath(workspaceId, request.auth.uid)).data.role == 'associe'
+            && (!('active' in get(memberDocPath(workspaceId, request.auth.uid)).data)
+                || get(memberDocPath(workspaceId, request.auth.uid)).data.active == true));
+    }
+
+    // ===============================================================
+    // Helper Functions — Schema, Types & Bounds
+    // ===============================================================
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data)
+        || data[field] == null
+        || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return isValidString(email, 3, 254)
+        && email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidIsoDate(dateStr) {
+      return dateStr is string
+        && dateStr.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidIsoDateTime(dateStr) {
+      return isValidString(dateStr, 10, 64)
+        && dateStr.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$');
+    }
+
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    function isValidOptionalList(data, field, maxSize) {
+      return !(field in data) || isValidList(data[field], maxSize);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isValidOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidOptionalTimestamp(data, field) {
+      return !(field in data)
+        || (data[field] is timestamp && data[field] <= request.time);
+    }
+
+    function isValidOffice(office) {
+      return office in ['paris', 'larochelle', 'marseille'];
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidWorkspace(data, workspaceId) {
+      return hasRequiredFields(data, ['id', 'name', 'createdAt', 'createdByUid'])
+        && hasOnlyAllowedFields(data, [
+          'id',
+          'name',
+          'firmCode',
+          'offices',
+          'allowedDomains',
+          'createdAt',
+          'createdByUid',
+          'updatedAt',
+          'updatedByUid'
+        ])
+        && data.id == workspaceId
+        && isValidString(data.id, 1, 64)
+        && isValidString(data.name, 1, 150)
+        && isValidOptionalString(data, 'firmCode', 1, 32)
+        && isValidOptionalList(data, 'offices', 10)
+        && isValidOptionalList(data, 'allowedDomains', 10)
+        && data.createdAt is timestamp
+        && data.createdAt <= request.time
+        && isValidString(data.createdByUid, 1, 128)
+        && isValidOptionalTimestamp(data, 'updatedAt')
+        && (!('updatedByUid' in data) || data.updatedByUid == request.auth.uid);
+    }
+
+    function isValidWorkspaceMember(data, workspaceId, memberUid) {
+      return hasRequiredFields(data, [
+          'uid',
+          'workspaceId',
+          'email',
+          'displayName',
+          'role',
+          'active',
+          'createdAt',
+          'createdByUid'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'uid',
+          'workspaceId',
+          'email',
+          'displayName',
+          'role',
+          'office',
+          'active',
+          'createdAt',
+          'createdByUid',
+          'updatedAt',
+          'updatedByUid'
+        ])
+        && data.uid == memberUid
+        && isValidString(data.uid, 1, 128)
+        && data.workspaceId == workspaceId
+        && isValidString(data.workspaceId, 1, 64)
+        && isValidEmail(data.email)
+        && isValidString(data.displayName, 1, 120)
+        && data.role in ['associe', 'collaborateur', 'honoraire', 'direction_financiere']
+        && (!('office' in data) || data.office in ['paris', 'larochelle', 'marseille', 'all'])
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.createdAt <= request.time
+        && isValidString(data.createdByUid, 1, 128)
+        && isValidOptionalTimestamp(data, 'updatedAt')
+        && (!('updatedByUid' in data) || data.updatedByUid == request.auth.uid);
+    }
+
+    function isValidCabinetState(data, workspaceId) {
+      return hasRequiredFields(data, ['workspaceId', 'dossiers', 'updatedByUid'])
+        && hasOnlyAllowedFields(data, [
+          'workspaceId',
+          'updatedByUid',
+          'updatedByEmail',
+          'cloudSyncedAt',
+          'lawyers',
+          'dossiers',
+          'events',
+          'timeEntries',
+          'expenses',
+          'carpaMovements',
+          'pieces',
+          'invoices',
+          'lastUpdatedAt'
+        ])
+        && data.workspaceId == workspaceId
+        && isValidString(data.workspaceId, 1, 64)
+        && data.updatedByUid == request.auth.uid
+        && (!('updatedByEmail' in data)
+            || data.updatedByEmail == null
+            || (isValidEmail(data.updatedByEmail) && data.updatedByEmail == request.auth.token.email))
+        && (!('cloudSyncedAt' in data)
+            || (data.cloudSyncedAt is timestamp && data.cloudSyncedAt == request.time))
+        && isValidList(data.dossiers, 1000)
+        && isValidOptionalList(data, 'lawyers', 100)
+        && isValidOptionalList(data, 'events', 5000)
+        && isValidOptionalList(data, 'timeEntries', 10000)
+        && isValidOptionalList(data, 'expenses', 10000)
+        && isValidOptionalList(data, 'carpaMovements', 5000)
+        && isValidOptionalList(data, 'pieces', 10000)
+        && isValidOptionalList(data, 'invoices', 5000)
+        && (!('lastUpdatedAt' in data) || isValidIsoDateTime(data.lastUpdatedAt));
+    }
+
+    function isValidDossier(data, workspaceId, dossierId) {
+      return hasRequiredFields(data, [
+          'id',
+          'workspaceId',
+          'code',
+          'title',
+          'practiceArea',
+          'office',
+          'status',
+          'leadPartnerId',
+          'collaboratorId',
+          'clientName',
+          'clientAddress',
+          'coInsurers',
+          'adverseParties',
+          'experts',
+          'jurisdiction',
+          'proceduralStage',
+          'feeArrangement',
+          'billingThresholdHT',
+          'stakeHT',
+          'stakeHistory',
+          'openedAt',
+          'summary',
+          'updatedByUid'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'id',
+          'workspaceId',
+          'code',
+          'title',
+          'practiceArea',
+          'office',
+          'status',
+          'leadPartnerId',
+          'collaboratorId',
+          'clientName',
+          'clientReference',
+          'clientAddress',
+          'insuredParty',
+          'coInsurers',
+          'adverseParties',
+          'experts',
+          'jurisdiction',
+          'rgNumber',
+          'proceduralStage',
+          'feeArrangement',
+          'hourlyRateOverride',
+          'billingThresholdHT',
+          'stakeHT',
+          'stakeHistory',
+          'openedAt',
+          'incidentDate',
+          'summary',
+          'isPinned',
+          'createdAt',
+          'createdByUid',
+          'updatedAt',
+          'updatedByUid'
+        ])
+        && data.id == dossierId
+        && isValidString(data.id, 1, 64)
+        && data.workspaceId == workspaceId
+        && isValidString(data.workspaceId, 1, 64)
+        && isValidString(data.code, 1, 32)
+        && isValidString(data.title, 1, 250)
+        && data.practiceArea in [
+          'transport_ferroviaire_routier',
+          'risques_industriels_produits',
+          'assurances_reassurance',
+          'genie_civil_construction',
+          'securite_sociale_fie',
+          'contentieux_commercial'
+        ]
+        && isValidOffice(data.office)
+        && data.status in [
+          'instruction',
+          'expertise_en_cours',
+          'mise_en_etat',
+          'plaidoirie_delibere',
+          'appel',
+          'cloture'
+        ]
+        && isValidString(data.leadPartnerId, 1, 64)
+        && isValidString(data.collaboratorId, 1, 64)
+        && isValidString(data.clientName, 1, 200)
+        && isValidOptionalString(data, 'clientReference', 0, 100)
+        && isValidString(data.clientAddress, 1, 500)
+        && isValidOptionalString(data, 'insuredParty', 0, 200)
+        && isValidList(data.coInsurers, 50)
+        && isValidList(data.adverseParties, 100)
+        && isValidList(data.experts, 50)
+        && isValidString(data.jurisdiction, 1, 200)
+        && isValidOptionalString(data, 'rgNumber', 0, 64)
+        && isValidString(data.proceduralStage, 1, 200)
+        && data.feeArrangement in ['temps_passe', 'forfait_etape', 'mixte_resultat']
+        && isValidOptionalNumber(data, 'hourlyRateOverride', 0, 10000)
+        && data.billingThresholdHT is number
+        && data.billingThresholdHT >= 0
+        && data.billingThresholdHT <= 100000000
+        && data.stakeHT is number
+        && data.stakeHT >= 0
+        && data.stakeHT <= 1000000000
+        && isValidList(data.stakeHistory, 200)
+        && isValidIsoDate(data.openedAt)
+        && (!('incidentDate' in data) || data.incidentDate == null || isValidIsoDate(data.incidentDate))
+        && isValidString(data.summary, 0, 5000)
+        && isValidOptionalBool(data, 'isPinned')
+        && data.updatedByUid == request.auth.uid
+        && isValidOptionalTimestamp(data, 'createdAt')
+        && isValidOptionalString(data, 'createdByUid', 1, 128)
+        && isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidInvoice(data, workspaceId, invoiceId) {
+      let isCredit = ('isCreditNote' in data && data.isCreditNote == true);
+      return hasRequiredFields(data, [
+          'id',
+          'workspaceId',
+          'invoiceNumber',
+          'dossierId',
+          'dossierCode',
+          'office',
+          'issueDate',
+          'dueDate',
+          'recipientName',
+          'recipientAddress',
+          'subject',
+          'lines',
+          'honorairesHT',
+          'fraisHT',
+          'deboursNoVAT',
+          'subtotalTaxableHT',
+          'vatAmount',
+          'totalTTC',
+          'provisionDeducted',
+          'netPayableTTC',
+          'status',
+          'updatedByUid'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'id',
+          'workspaceId',
+          'invoiceNumber',
+          'dossierId',
+          'dossierCode',
+          'office',
+          'issueDate',
+          'dueDate',
+          'recipientName',
+          'recipientAddress',
+          'recipientReference',
+          'sharePercentage',
+          'isCoInsuranceSplit',
+          'subject',
+          'lines',
+          'honorairesHT',
+          'fraisHT',
+          'deboursNoVAT',
+          'subtotalTaxableHT',
+          'vatAmount',
+          'totalTTC',
+          'provisionDeducted',
+          'netPayableTTC',
+          'status',
+          'paidDate',
+          'paymentMethod',
+          'isCreditNote',
+          'relatedInvoiceId',
+          'creditReason',
+          'createdAt',
+          'createdByUid',
+          'updatedAt',
+          'updatedByUid'
+        ])
+        && data.id == invoiceId
+        && isValidString(data.id, 1, 64)
+        && data.workspaceId == workspaceId
+        && isValidString(data.workspaceId, 1, 64)
+        && isValidString(data.invoiceNumber, 1, 64)
+        && isValidString(data.dossierId, 1, 64)
+        && isValidString(data.dossierCode, 1, 32)
+        && isValidOffice(data.office)
+        && isValidIsoDate(data.issueDate)
+        && isValidIsoDate(data.dueDate)
+        && isValidString(data.recipientName, 1, 200)
+        && isValidString(data.recipientAddress, 1, 500)
+        && isValidOptionalString(data, 'recipientReference', 0, 100)
+        && isValidOptionalNumber(data, 'sharePercentage', 0, 100)
+        && isValidOptionalBool(data, 'isCoInsuranceSplit')
+        && isValidString(data.subject, 1, 500)
+        && data.lines is list && data.lines.size() >= 1 && data.lines.size() <= 500
+        && data.honorairesHT is number
+        && data.fraisHT is number
+        && data.deboursNoVAT is number
+        && data.subtotalTaxableHT is number
+        && data.vatAmount is number
+        && data.totalTTC is number
+        && data.provisionDeducted is number
+        && data.netPayableTTC is number
+        && (isCredit
+            ? (data.netPayableTTC <= 0 && data.netPayableTTC >= -100000000
+               && data.totalTTC <= 0 && data.totalTTC >= -100000000)
+            : (data.netPayableTTC >= 0 && data.netPayableTTC <= 100000000
+               && data.totalTTC >= 0 && data.totalTTC <= 100000000))
+        && data.status in ['emise', 'payee', 'en_retard', 'annulee_par_avoir']
+        && (!('paidDate' in data) || data.paidDate == null || isValidIsoDate(data.paidDate))
+        && isValidOptionalString(data, 'paymentMethod', 0, 100)
+        && isValidOptionalBool(data, 'isCreditNote')
+        && isValidOptionalString(data, 'relatedInvoiceId', 1, 64)
+        && isValidOptionalString(data, 'creditReason', 0, 500)
+        && data.updatedByUid == request.auth.uid
+        && isValidOptionalTimestamp(data, 'createdAt')
+        && isValidOptionalString(data, 'createdByUid', 1, 128)
+        && isValidOptionalTimestamp(data, 'updatedAt');
+    }
+
+    function isValidInvoiceStatusTransition(prevStatus, nextStatus) {
+      return prevStatus == nextStatus
+        || (prevStatus == 'emise' && nextStatus in ['payee', 'en_retard', 'annulee_par_avoir'])
+        || (prevStatus == 'en_retard' && nextStatus in ['payee', 'annulee_par_avoir'])
+        || (prevStatus == 'payee' && nextStatus == 'annulee_par_avoir');
+    }
+
+    function isValidCarpaMovement(data, workspaceId, movementId) {
+      return hasRequiredFields(data, [
+          'id',
+          'workspaceId',
+          'dossierId',
+          'dossierCode',
+          'date',
+          'direction',
+          'counterparty',
+          'label',
+          'amount',
+          'carpaReference',
+          'availabilityDate',
+          'status'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'id',
+          'workspaceId',
+          'dossierId',
+          'dossierCode',
+          'date',
+          'direction',
+          'counterparty',
+          'label',
+          'amount',
+          'carpaReference',
+          'availabilityDate',
+          'status',
+          'createdAt',
+          'createdByUid',
+          'updatedAt',
+          'updatedByUid'
+        ])
+        && data.id == movementId
+        && isValidString(data.id, 1, 64)
+        && data.workspaceId == workspaceId
+        && isValidString(data.workspaceId, 1, 64)
+        && isValidString(data.dossierId, 1, 64)
+        && isValidString(data.dossierCode, 1, 32)
+        && isValidIsoDate(data.date)
+        && data.direction in [
+          'encaissement_tiers',
+          'decaissement_beneficiaire',
+          'prelevement_honoraires'
+        ]
+        && isValidString(data.counterparty, 1, 200)
+        && isValidString(data.label, 1, 500)
+        && data.amount is number
+        && data.amount > 0
+        && data.amount <= 100000000
+        && isValidString(data.carpaReference, 1, 64)
+        && isValidIsoDate(data.availabilityDate)
+        && data.status in ['en_delai_bonne_fin', 'disponible', 'regle']
+        && isValidOptionalTimestamp(data, 'createdAt')
+        && isValidOptionalString(data, 'createdByUid', 1, 128)
+        && isValidOptionalTimestamp(data, 'updatedAt')
+        && (!('updatedByUid' in data) || data.updatedByUid == request.auth.uid);
+    }
+
+    function isValidCarpaStatusTransition(prevStatus, nextStatus) {
+      return prevStatus == nextStatus
+        || (prevStatus == 'en_delai_bonne_fin' && nextStatus in ['disponible', 'regle'])
+        || (prevStatus == 'disponible' && nextStatus == 'regle');
+    }
+
+    function isValidAuditLog(data, workspaceId, logId) {
+      return hasRequiredFields(data, [
+          'id',
+          'workspaceId',
+          'action',
+          'entityType',
+          'entityId',
+          'actorUid',
+          'summary',
+          'createdAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'id',
+          'workspaceId',
+          'action',
+          'entityType',
+          'entityId',
+          'actorUid',
+          'actorEmail',
+          'summary',
+          'metadata',
+          'createdAt'
+        ])
+        && data.id == logId
+        && isValidString(data.id, 1, 64)
+        && data.workspaceId == workspaceId
+        && isValidString(data.workspaceId, 1, 64)
+        && isValidString(data.action, 1, 80)
+        && data.entityType in [
+          'workspace',
+          'member',
+          'state',
+          'dossier',
+          'invoice',
+          'carpa',
+          'piece',
+          'event',
+          'time_entry',
+          'expense',
+          'auth'
+        ]
+        && isValidString(data.entityId, 1, 128)
+        && data.actorUid == request.auth.uid
+        && (!('actorEmail' in data)
+            || data.actorEmail == null
+            || (isValidEmail(data.actorEmail) && data.actorEmail == request.auth.token.email))
+        && isValidString(data.summary, 1, 1000)
+        && (!('metadata' in data) || (data.metadata is map && data.metadata.size() <= 20))
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /workspaces/{workspaceId} {
+      allow read: if isAuthorizedWorkspaceMember(workspaceId);
+      allow create: if isWorkspaceAdmin(workspaceId)
+        && isValidWorkspace(request.resource.data, workspaceId)
+        && request.resource.data.createdByUid == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update: if isWorkspaceAdmin(workspaceId)
+        && isValidWorkspace(request.resource.data, workspaceId)
+        && areImmutableFieldsUnchanged(['id', 'createdAt', 'createdByUid']);
+      allow delete: if false;
+
+      // Workspace RBAC members (contains PII: read restricted to self or workspace admin)
+      match /members/{memberUid} {
+        allow read: if isVerifiedUser()
+          && (isOwner(memberUid) || isWorkspaceAdmin(workspaceId));
+        allow create: if isWorkspaceAdmin(workspaceId)
+          && isValidWorkspaceMember(request.resource.data, workspaceId, memberUid)
+          && request.resource.data.createdByUid == request.auth.uid
+          && request.resource.data.createdAt == request.time;
+        allow update: if isWorkspaceAdmin(workspaceId)
+          && isValidWorkspaceMember(request.resource.data, workspaceId, memberUid)
+          && areImmutableFieldsUnchanged(['uid', 'workspaceId', 'createdAt', 'createdByUid'])
+          && (memberUid != request.auth.uid
+              || request.resource.data.role == resource.data.role
+              || isBootstrapAdmin());
+        allow delete: if isWorkspaceAdmin(workspaceId)
+          && memberUid != request.auth.uid;
+      }
+
+      // Main synchronized cabinet state snapshot (workspaces/cabinet_dbm_workspace/state/current)
+      match /state/{docId} {
+        allow read: if isAuthorizedWorkspaceMember(workspaceId);
+        allow create, update: if isAuthorizedWorkspaceMember(workspaceId)
+          && isValidString(docId, 1, 64)
+          && isValidCabinetState(request.resource.data, workspaceId);
+        allow delete: if false;
+      }
+
+      // Per-dossier normalized subcollection
+      match /dossiers/{dossierId} {
+        allow read: if isAuthorizedWorkspaceMember(workspaceId);
+        allow create: if isAuthorizedWorkspaceMember(workspaceId)
+          && isValidDossier(request.resource.data, workspaceId, dossierId)
+          && (!('createdByUid' in request.resource.data)
+              || request.resource.data.createdByUid == request.auth.uid)
+          && (!('createdAt' in request.resource.data)
+              || request.resource.data.createdAt == request.time);
+        allow update: if isAuthorizedWorkspaceMember(workspaceId)
+          && isValidDossier(request.resource.data, workspaceId, dossierId)
+          && areImmutableFieldsUnchanged([
+            'id',
+            'workspaceId',
+            'code',
+            'openedAt',
+            'createdAt',
+            'createdByUid'
+          ]);
+        allow delete: if false;
+      }
+
+      // Billing invoices & credit notes (immutable legal/accounting core fields)
+      match /invoices/{invoiceId} {
+        allow read: if isAuthorizedWorkspaceMember(workspaceId);
+        allow create: if isAuthorizedWorkspaceMember(workspaceId)
+          && isValidInvoice(request.resource.data, workspaceId, invoiceId)
+          && (!('createdByUid' in request.resource.data)
+              || request.resource.data.createdByUid == request.auth.uid)
+          && (!('createdAt' in request.resource.data)
+              || request.resource.data.createdAt == request.time);
+        allow update: if isAuthorizedWorkspaceMember(workspaceId)
+          && isValidInvoice(request.resource.data, workspaceId, invoiceId)
+          && areImmutableFieldsUnchanged([
+            'id',
+            'workspaceId',
+            'invoiceNumber',
+            'dossierId',
+            'issueDate',
+            'honorairesHT',
+            'fraisHT',
+            'deboursNoVAT',
+            'vatAmount',
+            'totalTTC',
+            'netPayableTTC',
+            'isCreditNote',
+            'relatedInvoiceId',
+            'createdAt',
+            'createdByUid'
+          ])
+          && isValidInvoiceStatusTransition(resource.data.status, request.resource.data.status);
+        allow delete: if false;
+      }
+
+      // CARPA financial audit trail (updates restricted to availability status transitions)
+      match /carpa/{movementId} {
+        allow read: if isAuthorizedWorkspaceMember(workspaceId);
+        allow create: if isAuthorizedWorkspaceMember(workspaceId)
+          && isValidCarpaMovement(request.resource.data, workspaceId, movementId)
+          && (!('createdByUid' in request.resource.data)
+              || request.resource.data.createdByUid == request.auth.uid)
+          && (!('createdAt' in request.resource.data)
+              || request.resource.data.createdAt == request.time);
+        allow update: if isAuthorizedWorkspaceMember(workspaceId)
+          && isValidCarpaMovement(request.resource.data, workspaceId, movementId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status',
+            'updatedAt',
+            'updatedByUid'
+          ])
+          && (!('updatedByUid' in request.resource.data.diff(resource.data).affectedKeys())
+              || request.resource.data.updatedByUid == request.auth.uid)
+          && isValidCarpaStatusTransition(resource.data.status, request.resource.data.status);
+        allow delete: if false;
+      }
+
+      // Append-only audit logs
+      match /audit_logs/{logId} {
+        allow read: if isAuthorizedWorkspaceMember(workspaceId);
+        allow create: if isAuthorizedWorkspaceMember(workspaceId)
+          && isValidAuditLog(request.resource.data, workspaceId, logId);
+        allow update, delete: if false;
+      }
+    }
+  }
+}
