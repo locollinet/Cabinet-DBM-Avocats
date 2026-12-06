@@ -8,6 +8,7 @@ import {
   type User,
 } from 'firebase/auth';
 import { getFirestore, type Firestore } from 'firebase/firestore';
+import appletConfig from '../../firebase-applet-config.json';
 
 export interface FirebaseRuntimeConfig {
   apiKey: string;
@@ -26,19 +27,36 @@ function readEnvConfig(): FirebaseRuntimeConfig | null {
   const projectId = env.VITE_FIREBASE_PROJECT_ID?.trim();
   const appId = env.VITE_FIREBASE_APP_ID?.trim();
 
-  if (!apiKey || !authDomain || !projectId || !appId) {
+  if (apiKey && authDomain && projectId && appId) {
+    return {
+      apiKey,
+      authDomain,
+      projectId,
+      storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET?.trim() || undefined,
+      messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || undefined,
+      appId,
+      firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID?.trim() || undefined,
+    };
+  }
+
+  if (env.MODE === 'test') {
     return null;
   }
 
-  return {
-    apiKey,
-    authDomain,
-    projectId,
-    storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET?.trim() || undefined,
-    messagingSenderId: env.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || undefined,
-    appId,
-    firestoreDatabaseId: env.VITE_FIREBASE_DATABASE_ID?.trim() || undefined,
-  };
+  const fallback = appletConfig as Partial<FirebaseRuntimeConfig>;
+  if (fallback.apiKey && fallback.authDomain && fallback.projectId && fallback.appId) {
+    return {
+      apiKey: fallback.apiKey,
+      authDomain: fallback.authDomain,
+      projectId: fallback.projectId,
+      storageBucket: fallback.storageBucket,
+      messagingSenderId: fallback.messagingSenderId,
+      appId: fallback.appId,
+      firestoreDatabaseId: fallback.firestoreDatabaseId,
+    };
+  }
+
+  return null;
 }
 
 let cachedApp: FirebaseApp | null = null;
