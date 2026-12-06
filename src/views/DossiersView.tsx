@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowRight, FolderPlus, Search, Star } from 'lucide-react';
+import { ArrowRight, FolderPlus, Pencil, Search, Star } from 'lucide-react';
 import { useCabinet } from '../app/store';
+import { EditDossierModal } from '../components/EditDossierModal';
 import {
   computeDossierFinancials,
   formatEur,
@@ -22,6 +23,11 @@ export const DossiersView: React.FC<{
   const [search, setSearch] = useState('');
   const [practiceFilter, setPracticeFilter] = useState<PracticeArea | 'all'>('all');
   const [statusFilter, setStatusFilter] = useState<DossierStatus | 'all'>('all');
+  const [editingDossierId, setEditingDossierId] = useState<string | null>(null);
+  const editingDossier = useMemo(
+    () => state.dossiers.find((d) => d.id === editingDossierId) || null,
+    [state.dossiers, editingDossierId]
+  );
 
   const filtered = useMemo(() => {
     const nq = normalizeTextForMatch(search);
@@ -196,14 +202,25 @@ export const DossiersView: React.FC<{
                       </div>
                     </td>
 
-                    <td className="px-4 py-3.5 align-top text-right">
-                      <button
-                        type="button"
-                        onClick={() => openDossier(d.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-[#02085A] hover:bg-[#02085A] hover:text-white transition"
-                      >
-                        Ouvrir <ArrowRight className="h-3.5 w-3.5" />
-                      </button>
+                    <td className="px-4 py-3.5 align-top text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditingDossierId(d.id)}
+                          title={`Modifier ${d.code}`}
+                          aria-label={`Modifier ${d.code}`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1.5 text-xs font-semibold text-slate-600 hover:border-[#B5945B] hover:text-[#02085A] transition"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openDossier(d.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-semibold text-[#02085A] hover:bg-[#02085A] hover:text-white transition"
+                        >
+                          Ouvrir <ArrowRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );
@@ -212,6 +229,12 @@ export const DossiersView: React.FC<{
           </table>
         </div>
       </div>
+
+      <EditDossierModal
+        dossier={editingDossier}
+        isOpen={Boolean(editingDossier)}
+        onClose={() => setEditingDossierId(null)}
+      />
     </div>
   );
 };

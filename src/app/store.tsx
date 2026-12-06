@@ -76,6 +76,11 @@ interface CabinetContextValue {
   undoLastFlashTime: () => void;
   // Mutations
   createDossier: (payload: Omit<Dossier, 'id' | 'code' | 'openedAt' | 'stakeHistory'>) => Dossier;
+  updateDossier: (
+    dossierId: string,
+    patch: Partial<Omit<Dossier, 'id' | 'code' | 'openedAt' | 'stakeHistory'>>,
+    stakeChangeNote?: string
+  ) => Dossier | null;
   togglePinDossier: (dossierId: string) => void;
   updateDossierStake: (dossierId: string, amountHT: number, note: string) => void;
   addTimeEntry: (
@@ -101,6 +106,24 @@ interface CabinetContextValue {
   ) => ExpenseItem;
   attachExpenseReceipt: (expenseId: string, receiptName: string) => void;
   addProceduralEvent: (payload: Omit<ProceduralEvent, 'id' | 'dossierCode' | 'status'>) => ProceduralEvent;
+  addQuickLogBatch: (payload: {
+    timeEntries?: Array<{
+      dossierId: string;
+      lawyerId: string;
+      date: string;
+      category: TimeCategory;
+      hours: number;
+      description: string;
+    }>;
+    expenses?: Array<
+      Omit<ExpenseItem, 'id' | 'dossierCode' | 'vatRate' | 'vatAmount' | 'totalTTC' | 'billingStatus'>
+    >;
+    events?: Array<Omit<ProceduralEvent, 'id' | 'dossierCode' | 'status'>>;
+  }) => {
+    timeEntries: TimeEntry[];
+    expenses: ExpenseItem[];
+    events: ProceduralEvent[];
+  };
   toggleProceduralEventStatus: (eventId: string) => void;
   addPiece: (payload: Omit<DossierPiece, 'id' | 'number'>) => DossierPiece;
   togglePieceCommunicated: (pieceId: string) => void;
@@ -347,6 +370,46 @@ export const CabinetProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return created;
   };
 
+  const updateDossier: CabinetContextValue['updateDossier'] = (
+    dossierId,
+    patch,
+    stakeChangeNote
+  ) => {
+    const existing = state.dossiers.find((d) => d.id === dossierId);
+    if (!existing) return null;
+    const today = new Date().toISOString().slice(0, 10);
+    const nextStake =
+      typeof patch.stakeHT === 'number' && !Number.isNaN(patch.stakeHT)
+        ? patch.stakeHT
+        : existing.stakeHT;
+    const stakeChanged = nextStake !== existing.stakeHT;
+
+    const updated: Dossier = {
+      ...existing,
+      ...patch,
+      stakeHT: nextStake,
+      stakeHistory: stakeChanged
+        ? [
+            ...existing.stakeHistory,
+            {
+              id: `sh_${Date.now()}`,
+              date: today,
+              amountHT: nextStake,
+              note: stakeChangeNote?.trim() || 'Mise à jour de l’enjeu sur la fiche dossier',
+            },
+          ]
+        : existing.stakeHistory,
+    };
+
+    setState((prev) => ({
+      ...prev,
+      dossiers: prev.dossiers.map((d) => (d.id === dossierId ? updated : d)),
+      lastUpdatedAt: new Date().toISOString(),
+    }));
+    showToast(`Dossier ${existing.code} mis à jour`);
+    return updated;
+  };
+
   const togglePinDossier = (dossierId: string) => {
     setState((prev) => ({
       ...prev,
@@ -535,6 +598,101 @@ export const CabinetProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return created;
   };
 
+  const addQuickLogBatch: CabinetContextValue['addQuickLogBatch'] = ({
+    timeEntries: rawTimes = [],
+    expenses: rawExpenses = [],
+    events: rawEvents = [],
+  }) => {
+    const now = Date.now();
+    const createdTimes: TimeEntry[] = rawTimes.map((item, idx) => {
+      const dossier = state.dossiers.find((d) => d.id === item.dossierId);
+      const effectiveLawyerId =
+        item.lawyerId === 'law_finance' ? dossier?.leadPartnerId || 'law_boyer' : item.lawyerId;
+      const rate = getRateForLawyer(effectiveLawyerId, dossier);
+      return {
+        id: `te_${now}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        dossierId: item.dossierId,
+        dossierCode: dossier?.code || 'DBM',
+        lawyerId: effectiveLawyerId,
+        date: item.date,
+        category: item.category,
+        hours: roundCents(item.hours),
+        hourlyRateHT: rate,
+        description: item.description,
+        billingStatus: 'a_facturer',
+        createdAt: new Date().toISOString(),
+      };
+    });
+
+    const createdExpenses: ExpenseItem[] = rawExpenses.map((item, idx) => {
+      const dossier = state.dossiers.find((d) => d.id === item.dossierId);
+      const isDebours = item.kind === 'debours_exonere_tva';
+      const vatRate = isDebours ? 0 : STANDARD_VAT_RATE;
+      const computedAmountHT =
+        item.category === 'deplacement_km' && item.kilometers
+          ? roundCents(item.kilometers * KM_RATE_EUR)
+          : roundCents(item.amountHT);
+      const vatAmount = isDebours ? 0 : roundCents(computedAmountHT * vatRate);
+      const totalTTC = roundCents(computedAmountHT + vatAmount);
+      return {
+        ...item,
+        id: `exp_${now}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        dossierCode: dossier?.code || 'DBM',
+        amountHT: computedAmountHT,
+        vatRate,
+        vatAmount,
+        totalTTC,
+        billingStatus: 'a_facturer',
+      };
+    });
+
+    const createdEvents: ProceduralEvent[] = rawEvents.map((item, idx) => {
+      const dossier = state.dossiers.find((d) => d.id === item.dossierId);
+      return {
+        ...item,
+        id: `ev_${now}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        dossierCode: dossier?.code || 'DBM',
+        status: 'a_faire',
+      };
+    });
+
+    if (createdTimes.length > 0 || createdExpenses.length > 0 || createdEvents.length > 0) {
+      setState((prev) => ({
+        ...prev,
+        timeEntries: [...createdTimes, ...prev.timeEntries],
+        expenses: [...createdExpenses, ...prev.expenses],
+        events: [...createdEvents, ...prev.events],
+        lastUpdatedAt: new Date().toISOString(),
+      }));
+
+      const summaryParts: string[] = [];
+      if (createdTimes.length > 0) {
+        const totalH = roundCents(createdTimes.reduce((s, t) => s + t.hours, 0));
+        summaryParts.push(
+          `${createdTimes.length} temps (${totalH}h)`
+        );
+      }
+      if (createdExpenses.length > 0) {
+        const totalExpTTC = roundCents(createdExpenses.reduce((s, e) => s + e.totalTTC, 0));
+        summaryParts.push(
+          `${createdExpenses.length} frais/débours (${totalExpTTC} € TTC)`
+        );
+      }
+      if (createdEvents.length > 0) {
+        summaryParts.push(
+          `${createdEvents.length} échéance${createdEvents.length > 1 ? 's' : ''}`
+        );
+      }
+      showToast(`Saisie enregistrée : ${summaryParts.join(' · ')}`);
+    }
+
+    return {
+      timeEntries: createdTimes,
+      expenses: createdExpenses,
+      events: createdEvents,
+    };
+  };
+
   const toggleProceduralEventStatus = (eventId: string) => {
     setState((prev) => ({
       ...prev,
@@ -710,6 +868,7 @@ export const CabinetProvider: React.FC<{ children: React.ReactNode }> = ({ child
         dismissToast,
         undoLastFlashTime,
         createDossier,
+        updateDossier,
         togglePinDossier,
         updateDossierStake,
         addTimeEntry,
@@ -718,6 +877,7 @@ export const CabinetProvider: React.FC<{ children: React.ReactNode }> = ({ child
         addExpense,
         attachExpenseReceipt,
         addProceduralEvent,
+        addQuickLogBatch,
         toggleProceduralEventStatus,
         addPiece,
         togglePieceCommunicated,

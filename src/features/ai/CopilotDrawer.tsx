@@ -31,6 +31,7 @@ interface ChatMessage {
   text: string;
   mode?: 'gemini' | 'offline';
   modelUsed?: string;
+  isError?: boolean;
   metrics?: CopilotCardMetric[];
   actionCards?: CopilotActionCard[];
   draftDocument?: CopilotDraftDocument;
@@ -125,17 +126,18 @@ export const CopilotDrawer: React.FC<{
   const contextualSuggestions = useMemo(() => {
     if (activeDossier) {
       return [
+        `Qui est l’avocat adverse sur ${activeDossier.code} ?`,
+        `Quelles pièces ne sont pas communiquées au RPVA sur ${activeDossier.code} ?`,
         `Rédige une note de provisionnement assureur sur ${activeDossier.code}`,
-        `Pointe 1h30 rédaction dire sur ${activeDossier.code}`,
-        `Rédige un projet de dire à expert pour ${activeDossier.code}`,
-        `Quel est l’encours et le prochain délai sur ${activeDossier.code} ?`,
+        `J’ai passé 1h30 sur ${activeDossier.code} pour préparer le dire`,
       ];
     }
     return [
-      'Pointe 2h dire sur DBM-26-001 et 1h30 assignation sur DBM-26-004',
-      'Quelles sont les échéances critiques des 10 prochains jours ?',
-      'Vérifie un conflit d’intérêts sur SNCF Réseau',
-      'Quels dossiers dépassent le seuil de facturation ?',
+      'Qui nous doit de l’argent ?',
+      'Quelles sont les urgences des 10 prochains jours ?',
+      'Qui est l’avocat adverse sur le dossier Miramas ?',
+      'Peut-on défendre SNCF Réseau ?',
+      'Comment modifier les informations d’un dossier ?',
     ];
   }, [activeDossier]);
 
@@ -149,6 +151,32 @@ export const CopilotDrawer: React.FC<{
     setLoading(true);
 
     try {
+      // Si aucune clé Gemini n'est configurée (détecté via /api/health), exécuter explicitement
+      // le Moteur Local DBM (clairement étiqueté dans l'interface, sans jamais masquer une erreur Gemini).
+      if (geminiHealthy === false) {
+        const localReply = runOfflineCopilot({
+          prompt: text,
+          state,
+          selectedDossierId,
+          officeFilter,
+          currentLawyerId,
+        });
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `m-${Date.now()}`,
+            role: 'model',
+            text: localReply.text,
+            mode: 'offline',
+            metrics: localReply.metrics,
+            actionCards: localReply.actionCards,
+            draftDocument: localReply.draftDocument,
+            suggestedFollowUps: localReply.suggestedFollowUps,
+          },
+        ]);
+        return;
+      }
+
       const history = messages
         .filter((m) => m.id !== 'welcome')
         .slice(-6)
@@ -168,18 +196,26 @@ export const CopilotDrawer: React.FC<{
         }),
       });
 
-      let data: CopilotResponsePayload;
-      if (res.ok) {
-        data = await res.json();
-      } else {
-        data = runOfflineCopilot({
-          prompt: text,
-          state,
-          selectedDossierId,
-          officeFilter,
-          currentLawyerId,
-        });
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => null)) as { error?: string; code?: string } | null;
+        if (errPayload?.code === 'API_KEY_MISSING') {
+          setGeminiHealthy(false);
+        }
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `m-${Date.now()}`,
+            role: 'model',
+            isError: true,
+            text:
+              errPayload?.error ||
+              'Le service DBM Copilot a renvoyé une erreur. Vérifiez votre clé API Gemini dans Settings > Secrets.',
+          },
+        ]);
+        return;
       }
+
+      const data: CopilotResponsePayload = await res.json();
 
       setMessages((prev) => [
         ...prev,
@@ -196,24 +232,13 @@ export const CopilotDrawer: React.FC<{
         },
       ]);
     } catch {
-      const fallback = runOfflineCopilot({
-        prompt: text,
-        state,
-        selectedDossierId,
-        officeFilter,
-        currentLawyerId,
-      });
       setMessages((prev) => [
         ...prev,
         {
           id: `m-${Date.now()}`,
           role: 'model',
-          text: fallback.text,
-          mode: 'offline',
-          metrics: fallback.metrics,
-          actionCards: fallback.actionCards,
-          draftDocument: fallback.draftDocument,
-          suggestedFollowUps: fallback.suggestedFollowUps,
+          isError: true,
+          text: 'Impossible de joindre le serveur DBM Copilot. Vérifiez la connexion et réessayez.',
         },
       ]);
     } finally {
@@ -348,7 +373,7 @@ export const CopilotDrawer: React.FC<{
                 <h2 className="font-serif text-lg font-semibold tracking-wide">DBM Copilot</h2>
                 <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-medium text-[#E5C98B]">
                   <ShieldCheck className="h-3 w-3" />
-                  {geminiHealthy ? 'Gemini 3.8 Flash' : 'Moteur Déterministe'}
+                  {geminiHealthy ? 'Gemini 4 Flash' : 'Moteur Local DBM'}
                 </span>
               </div>
               <p className="text-xs text-slate-300">
@@ -378,6 +403,13 @@ export const CopilotDrawer: React.FC<{
           </div>
         </div>
 
+        {geminiHealthy === false && (
+          <div className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-[11px] text-amber-900">
+            <strong>Mode Moteur Local DBM actif</strong> — Pour activer Gemini 4 Flash, sélectionnez
+            une clé API Gemini dans <strong>Settings &gt; Secrets</strong>.
+          </div>
+        )}
+
         {/* Messages */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 bg-[#F7F8FB]">
           {messages.map((msg) => (
@@ -389,17 +421,25 @@ export const CopilotDrawer: React.FC<{
                 className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm shadow-xs ${
                   msg.role === 'user'
                     ? 'bg-[#02085A] text-white rounded-br-sm'
-                    : 'bg-white text-slate-800 border border-slate-200/80 rounded-bl-sm'
+                    : msg.isError
+                      ? 'bg-rose-50 text-rose-900 border border-rose-200 rounded-bl-sm'
+                      : 'bg-white text-slate-800 border border-slate-200/80 rounded-bl-sm'
                 }`}
               >
                 {msg.role === 'model' && (
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#B5945B]">
+                  <div
+                    className={`mb-1.5 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider ${
+                      msg.isError ? 'text-rose-700' : 'text-[#B5945B]'
+                    }`}
+                  >
                     <Bot className="h-3.5 w-3.5" />
                     <span>
                       DBM Copilot ·{' '}
-                      {msg.mode === 'gemini'
-                        ? msg.modelUsed || 'Gemini Flash'
-                        : 'Analyse Déterministe'}
+                      {msg.isError
+                        ? 'Erreur API Gemini'
+                        : msg.mode === 'gemini'
+                          ? msg.modelUsed || 'Gemini 4 Flash'
+                          : 'Moteur Local DBM'}
                     </span>
                   </div>
                 )}

@@ -1,5 +1,6 @@
 {
   "name": "DBM Avocats — Gestion de Cabinet",
   "description": "Application sur-mesure pour le Cabinet Delrue Boyer Marien (Paris, La Rochelle, Marseille) : dossiers contentieux & risques industriels, pointage binôme, facturation co-assurance, CARPA, délais & prescriptions, et copilote juridique Gemini Flash.",
-  "requestFramePermissions": ["microphone"]
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CopilotApiError,
   processCopilotRequest,
   setTestCopilotClientFactory,
 } from '../server/copilot';
@@ -65,23 +66,23 @@ describe('DBM Copilot IA — Outils Déterministes, Offline & Gemini Function Ca
     expect(exec.draftDocument?.content).toContain('AXA XL');
   });
 
-  it('exécute la boucle tool-calling Gemini via mock client et bascule en offline sans clé', async () => {
+  it('exécute la boucle tool-calling Gemini via mock client et signale une clé absente', async () => {
     const state = createInitialCabinetState();
 
-    // 1. Sans clé API -> bascule propre sur offline
-    const noKey = await processCopilotRequest(
-      {
-        prompt: 'Quel est le solde CARPA ?',
-        state,
-        activeTab: 'cockpit',
-        selectedDossierId: null,
-        officeFilter: 'all',
-        currentLawyerId: 'law_boyer',
-      },
-      ''
-    );
-    expect(noKey.mode).toBe('offline');
-    expect(noKey.text).toContain('CARPA');
+    // 1. Sans clé API -> erreur explicite (ne masque pas l'erreur silencieusement)
+    await expect(
+      processCopilotRequest(
+        {
+          prompt: 'Quel est le solde CARPA ?',
+          state,
+          activeTab: 'cockpit',
+          selectedDossierId: null,
+          officeFilter: 'all',
+          currentLawyerId: 'law_boyer',
+        },
+        ''
+      )
+    ).rejects.toBeInstanceOf(CopilotApiError);
 
     // 2. Avec clé + mock Gemini function call
     let callCount = 0;

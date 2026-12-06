@@ -4,17 +4,41 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
-import { createCopilotRouter } from './server/copilot';
+import { createCopilotRouter, isConfiguredGeminiKey } from './server/copilot';
 
 dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function resolvePort(): number {
+  const args = process.argv.slice(2);
+  let candidate: string | undefined;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith('--port=')) {
+      candidate = arg.slice('--port='.length);
+      break;
+    }
+    if ((arg === '--port' || arg === '-p') && args[i + 1]) {
+      candidate = args[i + 1];
+      break;
+    }
+    if (/^\d+$/.test(arg)) {
+      candidate = arg;
+      break;
+    }
+  }
+
+  const parsed = Number.parseInt(candidate || process.env.PORT || '', 10);
+  return Number.isInteger(parsed) && parsed > 0 && parsed < 65536 ? parsed : 3000;
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  const port = process.env.PORT ? parseInt(process.argv[2] || process.env.PORT, 10) : 3000;
+  const port = resolvePort();
   const isProd = process.env.NODE_ENV === 'production';
   const hmrDisabled = process.env.DISABLE_HMR === 'true';
 
@@ -24,7 +48,7 @@ async function startServer() {
     res.json({
       ok: true,
       app: 'DBM Avocats — Espace Cabinet',
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      geminiConfigured: isConfiguredGeminiKey(process.env.GEMINI_API_KEY),
       timestamp: new Date().toISOString(),
     });
   });

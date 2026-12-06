@@ -7,6 +7,9 @@ import type {
 
 export const ASSISTANT_TOOL_NAMES = [
   'inspect_dossiers',
+  'inspect_pieces',
+  'inspect_team_and_offices',
+  'inspect_invoices_and_payments',
   'check_deadlines_and_prescriptions',
   'run_conflict_check',
   'inspect_billing_and_wip',
@@ -52,7 +55,13 @@ export interface CopilotDraftDocument {
   title: string;
   dossierId: string;
   dossierCode: string;
-  documentKind: 'note_provisionnement' | 'dire_expert' | 'courrier_confrere' | 'synthese_dossier';
+  documentKind:
+    | 'note_provisionnement'
+    | 'dire_expert'
+    | 'courrier_confrere'
+    | 'synthese_dossier'
+    | 'relance_impaye'
+    | 'email_client';
   content: string;
 }
 

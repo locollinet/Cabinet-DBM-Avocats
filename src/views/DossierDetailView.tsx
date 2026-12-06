@@ -7,6 +7,7 @@ import {
   Download,
   FileText,
   Landmark,
+  Pencil,
   Play,
   Plus,
   Receipt,
@@ -15,6 +16,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useCabinet, type DossierVolet } from '../app/store';
+import { EditDossierModal, type EditDossierTab } from '../components/EditDossierModal';
 import {
   computeDossierFinancials,
   formatEur,
@@ -63,6 +65,13 @@ export const DossierDetailView: React.FC<{
     'note_provisionnement' | 'dire_expert' | 'courrier_confrere'
   >('note_provisionnement');
   const [draftText, setDraftText] = useState<string>('');
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editModalTab, setEditModalTab] = useState<EditDossierTab>('general');
+
+  const openEditModal = (tab: EditDossierTab = 'general') => {
+    setEditModalTab(tab);
+    setEditModalOpen(true);
+  };
 
   if (!dossier) return null;
 
@@ -144,22 +153,29 @@ export const DossierDetailView: React.FC<{
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => openEditModal('general')}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#B5945B]/60 bg-[#FDFBF7] px-3 py-1.5 text-xs font-semibold text-[#02085A] hover:bg-[#B5945B]/15 whitespace-nowrap transition"
+            >
+              <Pencil className="h-3.5 w-3.5 text-[#8A6D3B]" /> Modifier le dossier
+            </button>
+            <button
+              type="button"
               onClick={() => startTimerForDossier(dossier.id, 'etude_dossier', `Diligence ${dossier.code}`)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-[#02085A] hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-[#02085A] hover:bg-slate-50 whitespace-nowrap"
             >
               <Play className="h-3.5 w-3.5 text-[#015292]" /> Chrono sur ce dossier
             </button>
             <button
               type="button"
               onClick={() => onOpenQuickLog('time', dossier.id)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[#02085A] px-3 py-1.5 text-xs font-semibold text-[#02085A] hover:bg-[#02085A] hover:text-white transition"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#02085A] px-3 py-1.5 text-xs font-semibold text-[#02085A] hover:bg-[#02085A] hover:text-white whitespace-nowrap transition"
             >
               <Plus className="h-3.5 w-3.5" /> Pointer
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('billing')}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#02085A] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#015292]"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#02085A] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#015292] whitespace-nowrap"
             >
               <Receipt className="h-3.5 w-3.5" /> Facturer ({formatEur(fin.unbilledTotalHT)})
             </button>
@@ -241,9 +257,18 @@ export const DossierDetailView: React.FC<{
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-7 space-y-5">
             <div className="rounded-2xl bg-white border border-slate-200 p-5">
-              <h2 className="font-serif text-lg font-bold text-[#02085A] mb-2">
-                Exposé des faits & Stratégie DBM
-              </h2>
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <h2 className="font-serif text-lg font-bold text-[#02085A]">
+                  Exposé des faits & Stratégie DBM
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => openEditModal('general')}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#015292] hover:bg-blue-50 transition"
+                >
+                  <Pencil className="h-3 w-3" /> Modifier
+                </button>
+              </div>
               <p className="text-sm text-slate-700 leading-relaxed">{dossier.summary}</p>
               <div className="mt-4 grid grid-cols-2 gap-3 text-xs border-t border-slate-100 pt-3">
                 <div>
@@ -258,9 +283,18 @@ export const DossierDetailView: React.FC<{
             </div>
 
             <div className="rounded-2xl bg-white border border-slate-200 p-5">
-              <h2 className="font-serif text-lg font-bold text-[#02085A] mb-3">
-                Parties Adverses, Assureurs Tiers & Confrères
-              </h2>
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h2 className="font-serif text-lg font-bold text-[#02085A]">
+                  Parties Adverses, Assureurs Tiers & Confrères
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => openEditModal('adverse')}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#015292] hover:bg-blue-50 transition"
+                >
+                  <Pencil className="h-3 w-3" /> Gérer
+                </button>
+              </div>
               <div className="space-y-2.5">
                 {dossier.adverseParties.map((adv) => (
                   <div key={adv.id} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
@@ -280,10 +314,24 @@ export const DossierDetailView: React.FC<{
 
           <div className="lg:col-span-5 space-y-5">
             <div className="rounded-2xl bg-white border border-slate-200 p-5">
-              <h2 className="font-serif text-lg font-bold text-[#02085A] mb-3">
-                Client & Pool Co-Assurance
-              </h2>
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h2 className="font-serif text-lg font-bold text-[#02085A]">
+                  Client & Pool Co-Assurance
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => openEditModal('client_finance')}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#015292] hover:bg-blue-50 transition"
+                >
+                  <Pencil className="h-3 w-3" /> Modifier
+                </button>
+              </div>
               <div className="text-sm font-semibold text-slate-900">{dossier.clientName}</div>
+              {dossier.clientReference && (
+                <div className="text-xs font-mono text-slate-500 mt-0.5">
+                  Réf. client : {dossier.clientReference}
+                </div>
+              )}
               {dossier.insuredParty && (
                 <div className="text-xs text-slate-600 mt-0.5">Assuré : {dossier.insuredParty}</div>
               )}
@@ -313,9 +361,18 @@ export const DossierDetailView: React.FC<{
             </div>
 
             <div className="rounded-2xl bg-white border border-slate-200 p-5">
-              <h2 className="font-serif text-lg font-bold text-[#02085A] mb-3">
-                Experts Judiciaires & Sapiteurs
-              </h2>
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h2 className="font-serif text-lg font-bold text-[#02085A]">
+                  Experts Judiciaires & Sapiteurs
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => openEditModal('experts')}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#015292] hover:bg-blue-50 transition"
+                >
+                  <Pencil className="h-3 w-3" /> Gérer
+                </button>
+              </div>
               {dossier.experts.length === 0 ? (
                 <p className="text-xs text-slate-500">Aucun expert désigné sur ce dossier.</p>
               ) : (
@@ -666,6 +723,12 @@ export const DossierDetailView: React.FC<{
           />
         </div>
       )}
+      <EditDossierModal
+        dossier={dossier}
+        isOpen={editModalOpen}
+        initialTab={editModalTab}
+        onClose={() => setEditModalOpen(false)}
+      />
     </div>
   );
 };
