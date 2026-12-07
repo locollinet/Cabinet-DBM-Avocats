@@ -11,7 +11,7 @@ import {
   normalizeTextForMatch,
   roundCents,
   type LegalRuleId,
-} from '../../domain/legalRules';
+} from '../../domain/legalRules.ts';
 import {
   DOSSIER_STATUS_LABELS,
   OFFICE_DETAILS,
@@ -25,14 +25,14 @@ import {
   type OfficeId,
   type PracticeArea,
   type TimeCategory,
-} from '../../domain/types';
+} from '../../domain/types.ts';
 import type {
   CopilotActionCard,
   CopilotCardMetric,
   CopilotDraftDocument,
   CopilotResponsePayload,
   CopilotTimeActionCard,
-} from './types';
+} from './types.ts';
 
 const FRENCH_STOPWORDS = new Set([
   'le', 'la', 'les', 'de', 'du', 'des', 'un', 'une', 'sur', 'pour', 'dans', 'par', 'avec', 'sans',

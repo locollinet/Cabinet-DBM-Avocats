@@ -8,7 +8,7 @@ import type {
   OfficeId,
   ProceduralEvent,
   TimeEntry,
-} from './types';
+} from './types.ts';
 
 export const STANDARD_VAT_RATE = 0.2;
 export const KM_RATE_EUR = 0.95;

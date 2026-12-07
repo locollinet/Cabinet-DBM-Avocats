@@ -4,7 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
-import { createCopilotRouter, isConfiguredGeminiKey } from './server/copilot';
+import { createCopilotRouter, isConfiguredGeminiKey } from './server/copilot.ts';
 
 dotenv.config();
 
@@ -48,7 +48,10 @@ async function startServer() {
     res.json({
       ok: true,
       app: 'DBM Avocats — Espace Cabinet',
-      geminiConfigured: isConfiguredGeminiKey(process.env.GEMINI_API_KEY),
+      geminiConfigured:
+        isConfiguredGeminiKey(process.env.GEMINI_API_KEY) ||
+        (process.env.AI_BACKEND === 'vertex' &&
+          Boolean((process.env.GOOGLE_CLOUD_PROJECT || '').trim())),
       timestamp: new Date().toISOString(),
     });
   });
@@ -60,6 +63,7 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        allowedHosts: true,
         hmr: hmrDisabled ? false : { server: httpServer },
         watch: hmrDisabled ? null : {},
       },

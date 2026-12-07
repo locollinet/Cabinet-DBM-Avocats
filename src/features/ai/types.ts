@@ -1,9 +1,10 @@
 import type {
+  CabinetState,
   ExpenseCategory,
   ExpenseKind,
   OfficeId,
   TimeCategory,
-} from '../../domain/types';
+} from '../../domain/types.ts';
 
 export const ASSISTANT_TOOL_NAMES = [
   'inspect_dossiers',
@@ -82,9 +83,17 @@ export interface CopilotResponsePayload {
   suggestedFollowUps?: string[];
 }
 
+export interface CopilotServerErrorPayload {
+  kind: 'error';
+  status: number;
+  code: string;
+  error: string;
+  retryable?: boolean;
+}
+
 export interface CopilotApiRequest {
   prompt: string;
-  state: import('../../domain/types').CabinetState;
+  state: CabinetState;
   activeTab: string;
   selectedDossierId: string | null;
   officeFilter: OfficeId | 'all';

@@ -23,6 +23,7 @@ import type {
   CopilotCardMetric,
   CopilotDraftDocument,
   CopilotResponsePayload,
+  CopilotServerErrorPayload,
 } from './types';
 
 interface ChatMessage {
@@ -32,47 +33,157 @@ interface ChatMessage {
   mode?: 'gemini' | 'offline';
   modelUsed?: string;
   isError?: boolean;
+  retryPrompt?: string;
+  retryable?: boolean;
   metrics?: CopilotCardMetric[];
   actionCards?: CopilotActionCard[];
   draftDocument?: CopilotDraftDocument;
   suggestedFollowUps?: string[];
 }
 
+const CLIENT_FETCH_TIMEOUT_MS = 65_000;
+
+function renderInlineMarkdown(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|_[^_]+_|`[^`]+`)/g);
+  return parts.map((part, j) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return (
+        <strong key={j} className="font-semibold text-[#02085A]">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith('_') && part.endsWith('_')) {
+      return (
+        <em key={j} className="text-slate-600">
+          {part.slice(1, -1)}
+        </em>
+      );
+    }
+    if (part.startsWith('`') && part.endsWith('`')) {
+      return (
+        <code
+          key={j}
+          className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-[#02085A]"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    return <React.Fragment key={j}>{part}</React.Fragment>;
+  });
+}
+
+function parseTableRow(line: string): string[] {
+  const trimmed = line.trim();
+  const inner = trimmed.replace(/^\|/, '').replace(/\|$/, '');
+  return inner.split('|').map((cell) => cell.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  return /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(line.trim());
+}
+
 function renderSimpleMarkdown(text: string): React.ReactNode {
-  return text.split('\n').map((line, i) => {
-    const parts = line.split(/(\*\*[^*]+\*\*|_[^_]+_|`[^`]+`)/g);
-    return (
-      <p key={i} className={line.trim() === '' ? 'h-2' : 'leading-relaxed'}>
-        {parts.map((part, j) => {
-          if (part.startsWith('**') && part.endsWith('**')) {
-            return (
-              <strong key={j} className="font-semibold text-[#02085A]">
-                {part.slice(2, -2)}
-              </strong>
-            );
-          }
-          if (part.startsWith('_') && part.endsWith('_')) {
-            return (
-              <em key={j} className="text-slate-600">
-                {part.slice(1, -1)}
-              </em>
-            );
-          }
-          if (part.startsWith('`') && part.endsWith('`')) {
-            return (
-              <code
-                key={j}
-                className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-[#02085A]"
-              >
-                {part.slice(1, -1)}
-              </code>
-            );
-          }
-          return <React.Fragment key={j}>{part}</React.Fragment>;
-        })}
+  const lines = text.split('\n');
+  const nodes: React.ReactNode[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (
+      trimmed.startsWith('|') &&
+      i + 1 < lines.length &&
+      isTableSeparator(lines[i + 1])
+    ) {
+      const headers = parseTableRow(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        rows.push(parseTableRow(lines[i]));
+        i++;
+      }
+      nodes.push(
+        <div
+          key={`tbl-${i}`}
+          className="my-2 overflow-x-auto rounded-lg border border-slate-200 bg-white"
+        >
+          <table className="w-full border-collapse text-left text-xs">
+            <thead className="bg-slate-50 text-[#02085A]">
+              <tr>
+                {headers.map((h, hIdx) => (
+                  <th
+                    key={hIdx}
+                    className="border-b border-slate-200 px-2.5 py-1.5 font-semibold whitespace-nowrap"
+                  >
+                    {renderInlineMarkdown(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rows.map((row, rIdx) => (
+                <tr key={rIdx} className="hover:bg-slate-50/60">
+                  {headers.map((_, cIdx) => (
+                    <td key={cIdx} className="px-2.5 py-1.5 text-slate-700 align-top">
+                      {renderInlineMarkdown(row[cIdx] ?? '')}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    if (trimmed === '') {
+      nodes.push(<div key={`sp-${i}`} className="h-2" />);
+      i++;
+      continue;
+    }
+
+    const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      nodes.push(
+        <p
+          key={`h-${i}`}
+          className={`font-semibold text-[#02085A] ${
+            level === 1 ? 'text-sm mt-2' : level === 2 ? 'text-[13px] mt-1.5' : 'text-xs mt-1'
+          }`}
+        >
+          {renderInlineMarkdown(headingMatch[2])}
+        </p>
+      );
+      i++;
+      continue;
+    }
+
+    const bulletMatch = trimmed.match(/^(?:[-*•])\s+(.+)$/);
+    if (bulletMatch) {
+      nodes.push(
+        <div key={`b-${i}`} className="flex items-start gap-2 leading-relaxed">
+          <span className="mt-0.5 text-[#B5945B] select-none">•</span>
+          <span className="flex-1">{renderInlineMarkdown(bulletMatch[1])}</span>
+        </div>
+      );
+      i++;
+      continue;
+    }
+
+    nodes.push(
+      <p key={`p-${i}`} className="leading-relaxed">
+        {renderInlineMarkdown(line)}
       </p>
     );
-  });
+    i++;
+  }
+
+  return nodes;
 }
 
 export const CopilotDrawer: React.FC<{
@@ -150,10 +261,12 @@ export const CopilotDrawer: React.FC<{
     setMessages((prev) => [...prev, userMsg]);
     setLoading(true);
 
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+
     try {
-      // Si aucune clé Gemini n'est configurée (détecté via /api/health), exécuter explicitement
-      // le Moteur Local DBM (clairement étiqueté dans l'interface, sans jamais masquer une erreur Gemini).
-      if (geminiHealthy === false) {
+      // Moteur Local DBM uniquement hors-ligne réel ou lorsque aucune clé Gemini n'est configurée.
+      // Ne jamais masquer une erreur API Gemini derrière une réponse locale.
+      if (!navigator.onLine || geminiHealthy === false) {
         const localReply = runOfflineCopilot({
           prompt: text,
           state,
@@ -178,13 +291,17 @@ export const CopilotDrawer: React.FC<{
       }
 
       const history = messages
-        .filter((m) => m.id !== 'welcome')
+        .filter((m) => m.id !== 'welcome' && !m.isError)
         .slice(-6)
         .map((m) => ({ role: m.role, text: m.text }));
+
+      const controller = new AbortController();
+      timeoutId = setTimeout(() => controller.abort(), CLIENT_FETCH_TIMEOUT_MS);
 
       const res = await fetch('/api/copilot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           prompt: text,
           state,
@@ -196,9 +313,47 @@ export const CopilotDrawer: React.FC<{
         }),
       });
 
-      if (!res.ok) {
-        const errPayload = (await res.json().catch(() => null)) as { error?: string; code?: string } | null;
-        if (errPayload?.code === 'API_KEY_MISSING') {
+      const contentType = res.headers.get('content-type') || 'inconnu';
+      const rawText = await res.text();
+      let parsed:
+        | CopilotResponsePayload
+        | CopilotServerErrorPayload
+        | { error?: string; code?: string }
+        | null = null;
+
+      if (rawText.trim()) {
+        try {
+          parsed = JSON.parse(rawText) as
+            | CopilotResponsePayload
+            | CopilotServerErrorPayload
+            | { error?: string; code?: string };
+        } catch {
+          parsed = null;
+        }
+      }
+
+      if (!parsed) {
+        const snippet = rawText.replace(/\s+/g, ' ').trim().slice(0, 140);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `m-${Date.now()}`,
+            role: 'model',
+            isError: true,
+            retryPrompt: text,
+            retryable: true,
+            text: `Réponse non JSON du serveur DBM Copilot (HTTP ${res.status}, type ${contentType})${snippet ? ` : ${snippet}` : '.'}`,
+          },
+        ]);
+        return;
+      }
+
+      if (!res.ok || ('kind' in parsed && parsed.kind === 'error')) {
+        const errPayload = parsed as Partial<CopilotServerErrorPayload> & {
+          error?: string;
+          code?: string;
+        };
+        if (errPayload.code === 'API_KEY_MISSING') {
           setGeminiHealthy(false);
         }
         setMessages((prev) => [
@@ -207,15 +362,19 @@ export const CopilotDrawer: React.FC<{
             id: `m-${Date.now()}`,
             role: 'model',
             isError: true,
+            retryPrompt: text,
+            retryable:
+              errPayload.retryable ??
+              (errPayload.code !== 'API_KEY_MISSING' && errPayload.code !== 'API_KEY_INVALID'),
             text:
-              errPayload?.error ||
-              'Le service DBM Copilot a renvoyé une erreur. Vérifiez votre clé API Gemini dans Settings > Secrets.',
+              errPayload.error ||
+              `Le service DBM Copilot a renvoyé une erreur (HTTP ${res.status}, type ${contentType}).`,
           },
         ]);
         return;
       }
 
-      const data: CopilotResponsePayload = await res.json();
+      const data = parsed as CopilotResponsePayload;
 
       setMessages((prev) => [
         ...prev,
@@ -231,17 +390,25 @@ export const CopilotDrawer: React.FC<{
           suggestedFollowUps: data.suggestedFollowUps,
         },
       ]);
-    } catch {
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
       setMessages((prev) => [
         ...prev,
         {
           id: `m-${Date.now()}`,
           role: 'model',
           isError: true,
-          text: 'Impossible de joindre le serveur DBM Copilot. Vérifiez la connexion et réessayez.',
+          retryPrompt: text,
+          retryable: true,
+          text: isAbort
+            ? 'Le délai d’attente client (65 s) a expiré avant la réponse de Gemini. Cliquez sur Réessayer.'
+            : 'Impossible de joindre le serveur DBM Copilot. Vérifiez la connexion et réessayez.',
         },
       ]);
     } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
       setLoading(false);
     }
   };
@@ -446,6 +613,20 @@ export const CopilotDrawer: React.FC<{
                 <div className={msg.role === 'user' ? 'text-white' : 'space-y-1'}>
                   {msg.role === 'user' ? msg.text : renderSimpleMarkdown(msg.text)}
                 </div>
+
+                {msg.isError && msg.retryPrompt && (
+                  <div className="mt-2.5 flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => sendPrompt(msg.retryPrompt)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-xs font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-50 transition"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      Réessayer
+                    </button>
+                  </div>
+                )}
 
                 {/* Metrics */}
                 {msg.metrics && msg.metrics.length > 0 && (

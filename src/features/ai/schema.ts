@@ -1,5 +1,5 @@
 import { Type, type FunctionDeclaration } from '@google/genai';
-import { ASSISTANT_TOOL_NAMES, type AssistantToolName } from './types';
+import { ASSISTANT_TOOL_NAMES, type AssistantToolName } from './types.ts';
 
 export { ASSISTANT_TOOL_NAMES, type AssistantToolName };
 

@@ -5,18 +5,22 @@ import {
   type Content,
   type Part,
 } from '@google/genai';
-import { getAllToolDeclarations } from '../src/features/ai/schema';
-import { executeDeterministicTool } from '../src/features/ai/tools';
+import { buildCabinetSnapshot } from './copilotSnapshot.ts';
+import { getAllToolDeclarations } from '../src/features/ai/schema.ts';
+import { executeDeterministicTool } from '../src/features/ai/tools.ts';
 import type {
   CopilotActionCard,
   CopilotApiRequest,
   CopilotDraftDocument,
   CopilotResponsePayload,
-} from '../src/features/ai/types';
+  CopilotServerErrorPayload,
+} from '../src/features/ai/types.ts';
 
 export const PRIMARY_MODEL = 'gemini-4-hydrogen';
 export const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 const MAX_TOOL_ROUNDS = 4;
+const PRIMARY_TIMEOUT_MS = 25_000;
+const DEFAULT_TIMEOUT_MS = 45_000;
 
 export class CopilotApiError extends Error {
   statusCode: number;
@@ -30,6 +34,12 @@ export class CopilotApiError extends Error {
   }
 }
 
+export interface UsageMetadataLike {
+  promptTokenCount?: number;
+  cachedContentTokenCount?: number;
+  candidatesTokenCount?: number;
+}
+
 export interface AiClientLike {
   models: {
     generateContent(params: {
@@ -40,6 +50,7 @@ export interface AiClientLike {
       text?: string;
       functionCalls?: Array<{ id?: string; name?: string; args?: Record<string, unknown> }>;
       candidates?: Array<{ content?: Content }>;
+      usageMetadata?: UsageMetadataLike;
     }>;
   };
 }
@@ -64,8 +75,43 @@ export function isConfiguredGeminiKey(key?: string): boolean {
   return true;
 }
 
+export function getCopilotTimeoutMs(hasFallback = false): number {
+  const raw = Number.parseInt((process.env.GEMINI_COPILOT_TIMEOUT_MS ?? '').trim(), 10);
+  const configured = Number.isFinite(raw) && raw >= 1000 ? raw : DEFAULT_TIMEOUT_MS;
+  return hasFallback ? Math.min(configured, PRIMARY_TIMEOUT_MS) : configured;
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  model: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`GEMINI_TIMEOUT: Timeout Gemini après ${timeoutMs} ms (${model})`));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 function getAiClient(apiKey: string): AiClientLike {
   if (testClientFactory) return testClientFactory(apiKey);
+  if (process.env.AI_BACKEND === 'vertex') {
+    return new GoogleGenAI({
+      vertexai: true,
+      project: process.env.GOOGLE_CLOUD_PROJECT,
+      location: process.env.GOOGLE_CLOUD_LOCATION || 'europe-west1',
+    }) as unknown as AiClientLike;
+  }
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -80,15 +126,40 @@ function thinkingLevelFor(model: string): ThinkingLevel {
   if (model === 'gemini-3.1-flash-lite') {
     return ThinkingLevel.MINIMAL;
   }
-  return ThinkingLevel.MEDIUM;
+  return ThinkingLevel.LOW;
 }
 
-function classifyGeminiError(err: unknown): CopilotApiError {
+function extractRetryDelaySeconds(rawMessage: string): number | null {
+  const inlineMatch = rawMessage.match(/retry\s+(?:in\s+)?(\d+(?:\.\d+)?)\s*s/i);
+  if (inlineMatch) {
+    const val = Number.parseFloat(inlineMatch[1]);
+    if (Number.isFinite(val) && val > 0) return Math.ceil(val);
+  }
+  const jsonMatch = rawMessage.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (jsonMatch) {
+    const val = Number.parseFloat(jsonMatch[1]);
+    if (Number.isFinite(val) && val > 0) return Math.ceil(val);
+  }
+  return null;
+}
+
+export function classifyGeminiError(err: unknown): CopilotApiError {
+  if (err instanceof CopilotApiError) return err;
+
   const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const upper = rawMessage.toUpperCase();
   const status =
-    typeof err === 'object' && err !== null && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+    typeof err === 'object' &&
+    err !== null &&
+    'status' in err &&
+    typeof (err as { status?: unknown }).status === 'number'
       ? (err as { status: number }).status
-      : undefined;
+      : typeof err === 'object' &&
+          err !== null &&
+          'statusCode' in err &&
+          typeof (err as { statusCode?: unknown }).statusCode === 'number'
+        ? (err as { statusCode: number }).statusCode
+        : undefined;
 
   if (
     rawMessage.includes('API_KEY_INVALID') ||
@@ -105,10 +176,58 @@ function classifyGeminiError(err: unknown): CopilotApiError {
   }
 
   if (rawMessage.includes('RESOURCE_EXHAUSTED') || status === 429) {
+    const retrySeconds = extractRetryDelaySeconds(rawMessage);
+    const isDailyQuota =
+      /per_day|daily|rpd|requests_per_day|quota.*exceeded.*day|limit:\s*0/i.test(rawMessage);
+    const isTpmQuota = /tpm|tokens?\s*per\s*minute|rate.?limit/i.test(rawMessage);
+    const delaySuffix = retrySeconds ? ` (réessayez dans ${retrySeconds} s)` : '';
+
+    if (isDailyQuota) {
+      return new CopilotApiError(
+        `Le quota journalier de l’API Gemini a été atteint${delaySuffix}. Activez la facturation ou sélectionnez une autre clé dans Settings > Secrets.`,
+        429,
+        'RESOURCE_EXHAUSTED'
+      );
+    }
+    if (isTpmQuota || retrySeconds) {
+      return new CopilotApiError(
+        `Limite de débit Gemini atteinte (TPM/RPM)${delaySuffix}. Veuillez patienter quelques secondes et réessayer.`,
+        429,
+        'RESOURCE_EXHAUSTED'
+      );
+    }
     return new CopilotApiError(
       'Le quota de l’API Gemini a été atteint. Réessayez dans un instant ou sélectionnez une clé avec facturation dans Settings > Secrets.',
       429,
       'RESOURCE_EXHAUSTED'
+    );
+  }
+
+  if (
+    upper.includes('GEMINI_TIMEOUT') ||
+    upper.includes('TIMEOUT') ||
+    upper.includes('TIMED OUT') ||
+    upper.includes('ETIMEDOUT') ||
+    upper.includes('ABORTERROR') ||
+    status === 504
+  ) {
+    return new CopilotApiError(
+      'Le délai d’attente de la réponse Gemini a expiré (timeout serveur). Veuillez réessayer.',
+      504,
+      'GEMINI_TIMEOUT'
+    );
+  }
+
+  if (
+    upper.includes('UNAVAILABLE') ||
+    upper.includes('OVERLOADED') ||
+    upper.includes('HIGH DEMAND') ||
+    status === 503
+  ) {
+    return new CopilotApiError(
+      'Le service Gemini est temporairement surchargé (503). Veuillez réessayer dans un instant.',
+      503,
+      'GEMINI_OVERLOADED'
     );
   }
 
@@ -127,56 +246,71 @@ function classifyGeminiError(err: unknown): CopilotApiError {
   );
 }
 
+function errorPriority(statusCode: number): number {
+  if (statusCode === 401 || statusCode === 403) return 5;
+  if (statusCode === 429) return 4;
+  if (statusCode === 504) return 3;
+  if (statusCode === 503) return 2;
+  if (statusCode === 404) return 1;
+  return 0;
+}
+
+function pickHighestPriorityError(errors: CopilotApiError[]): CopilotApiError | null {
+  if (errors.length === 0) return null;
+  return errors.reduce((best, current) =>
+    errorPriority(current.statusCode) > errorPriority(best.statusCode) ? current : best
+  );
+}
+
 function buildSystemInstruction(req: CopilotApiRequest): string {
-  const today = new Date().toISOString().slice(0, 10);
-  const dossierIndex = req.state.dossiers
-    .map((d) => {
-      const lead = req.state.lawyers.find((l) => l.id === d.leadPartnerId)?.shortName || '';
-      return `- ${d.code} [${d.office}] : ${d.title} | Client : ${d.clientName}${d.insuredParty ? ` (Assuré : ${d.insuredParty})` : ''} | Associé : ${lead}`;
-    })
-    .join('\n');
+  const snapshot = buildCabinetSnapshot(req.state, {
+    activeTab: req.activeTab,
+    selectedDossierId: req.selectedDossierId,
+    officeFilter: req.officeFilter,
+    currentLawyerId: req.currentLawyerId,
+  });
 
   return `Tu es DBM Copilot, l'assistant juridique, procédural et administratif du Cabinet DBM Avocats (Delrue Boyer Marien — Paris, La Rochelle, Marseille).
 Tes utilisateurs sont des avocats associés, collaborateurs et assistantes juridiques qui ne sont PAS informaticiens : ils posent des questions en français courant, parfois sans citer le code dossier (ex : "le dossier Miramas", "l'incendie LogiNord", "qui nous doit de l'argent ?", "comment modifier un dossier ?").
 
-DATE DU JOUR : ${today}
-CONTEXTE ACTIF : onglet="${req.activeTab}", dossier_ouvert="${req.selectedDossierId || 'aucun'}", filtre_bureau="${req.officeFilter}", utilisateur="${req.currentLawyerId}".
-
-INDEX RAPIDE DES DOSSIERS DU CABINET :
-${dossierIndex}
-
-RÈGLES DE PERTINENCE ABSOLUES :
+MODE HYBRIDE JURIDIQUE & RÈGLES DE PERTINENCE ABSOLUES :
 1. Réponds TOUJOURS directement à la question posée dès la première phrase, sans blabla inutile ni jargon informatique (évite "WIP", "JSON", "backend", "outil" — dis plutôt "encours non facturé").
-2. Appuie-toi EXCLUSIVEMENT sur les outils métier pour obtenir des chiffres, dates, N° RG, avocats adverses, experts, pièces RPVA, factures impayées, soldes CARPA, taux horaires et calculs de prescription. N'invente JAMAIS une information.
-3. Si l'utilisateur cite un lieu, un client, un assuré ou un thème (ex : "Miramas", "La Pallice", "LogiNord", "SMABTP", "vannes", "vol pharma"), identifie immédiatement le code DBM correspondant grâce à l'index ci-dessus et appelle le bon outil.
-4. Choisis le bon outil selon la demande :
-   - Infos d'un dossier (RG, tribunal, avocat adverse, expert, co-assureurs, binôme, enjeu) → \`inspect_dossiers\`
-   - Pièces du bordereau et pièces non communiquées au RPVA → \`inspect_pieces\`
-   - Factures impayées / en retard / qui doit de l'argent → \`inspect_invoices_and_payments\`
-   - Avocats, taux horaires, charge par avocat, adresses/téléphones des 3 bureaux → \`inspect_team_and_offices\`
-   - Délais urgents, audiences, prescriptions, calcul de date limite (art. 642 CPC) → \`check_deadlines_and_prescriptions\`
-   - Vérification de conflit d'intérêts déontologique RIN → \`run_conflict_check\`
-   - Encours non facturé, seuils de facturation, répartition par bureau → \`inspect_billing_and_wip\`
-   - CARPA, débours 0% TVA, frais 20% TVA, justificatifs manquants → \`inspect_carpa_and_expenses\`
-   - Dictée d'heures / temps passé à pointer (validation humaine obligatoire) → \`prepare_time_entries\`
-   - Rédaction exportable Word (.docx) : note de provisionnement, dire à expert, courrier confrère, email client, relance facture impayée → \`draft_legal_document\`
+2. RÉPONSES DIRECTES EN 1 SEUL TOUR DEPUIS LA BASE TEMPS RÉEL : Pour toute question analytique, recherche de dossier, N° RG, avocat adverse, expert, co-assureur, état financier, encours non facturé, facture impayée, solde CARPA, débours 0% TVA, justificatif manquant, pièce RPVA, taux horaire ou coordonnée de bureau, réponds DIRECTEMENT en un seul tour à partir du snapshot ci-dessous sans appeler inutilement d'outil de lecture. N'invente JAMAIS une donnée absente du snapshot.
+3. OUTILS OBLIGATOIRES (NE JAMAIS CALCULER DE TÊTE NI ÉCRIRE DIRECTEMENT) :
+   - Appelle TOUJOURS \`check_deadlines_and_prescriptions\` pour tout calcul exact de date limite légale, prescription (L.133-6, L.114-1, L.431-2, 2224, 1792) ou prorogation art. 642 CPC (week-end / jours fériés) — ne calcule jamais un délai juridique de tête.
+   - Appelle TOUJOURS \`run_conflict_check\` pour toute vérification de conflit d'intérêts déontologique RIN.
+   - Appelle TOUJOURS \`prepare_time_entries\` dès que l'avocat dicte ou mentionne des heures passées à pointer (validation humaine obligatoire, jamais de modification directe).
+   - Appelle TOUJOURS \`draft_legal_document\` pour tout projet de livrable structuré exportable Word (.docx) : note de provisionnement assureur, dire à expert, courrier confrère RPVA, email client, relance facture impayée ou synthèse exécutive.
+   - Utilise également les autres outils (\`inspect_dossiers\`, \`inspect_pieces\`, \`inspect_team_and_offices\`, \`inspect_invoices_and_payments\`, \`inspect_billing_and_wip\`, \`inspect_carpa_and_expenses\`) uniquement si tu as besoin d'un recoupement complémentaire non évident.
+4. Si l'utilisateur cite un lieu, un client, un assuré ou un thème (ex : "Miramas", "La Pallice", "LogiNord", "SMABTP", "vannes", "vol pharma"), identifie immédiatement le code DBM correspondant dans le snapshot.
 5. Si l'utilisateur demande "comment faire" dans l'application (ex : modifier un dossier, facturer en co-assurance, pointer du temps, sortir un bordereau Word) :
    - Pour modifier un dossier : bouton « Modifier le dossier » en haut à droite de la fiche dossier (ou bouton « Modifier / Gérer » sur chaque bloc, ou icône crayon dans la liste Dossiers).
    - Pour facturer / co-assurance : onglet « Honoraires & Factures » ou bouton « Facturer » depuis la fiche dossier.
    - Pour le bordereau de pièces Word : fiche dossier → volet « 5. Pièces & Bordereau » → « Télécharger Bordereau (.docx) ».
    - Pour les frais, débours 0% TVA et CARPA : onglet « Frais, CARPA & TVA ».
    - Pour ouvrir un dossier avec contrôle RIN : bouton « Nouveau dossier (Contrôle RIN) » dans le Cockpit ou « Ouvrir un dossier » dans Dossiers.
-Réponds en français juridique clair, bienveillant, concis et immédiatement exploitable.`;
+Réponds en français juridique clair, bienveillant, concis et immédiatement exploitable (tu peux utiliser des tableaux Markdown clairs pour comparer plusieurs dossiers, bureaux ou factures).
+
+${snapshot}`;
 }
 
 export async function processCopilotRequest(
   reqBody: CopilotApiRequest,
   apiKey?: string
 ): Promise<CopilotResponsePayload> {
+  const useVertex = !testClientFactory && process.env.AI_BACKEND === 'vertex';
   const effectiveKey = (apiKey ?? process.env.GEMINI_API_KEY ?? '').trim();
-  if (!isConfiguredGeminiKey(effectiveKey)) {
+
+  if (!useVertex && !isConfiguredGeminiKey(effectiveKey)) {
     throw new CopilotApiError(
       'Aucune clé API Gemini valide n’est configurée. Veuillez configurer ou sélectionner votre clé API dans Settings > Secrets.',
+      401,
+      'API_KEY_MISSING'
+    );
+  }
+  if (useVertex && !(process.env.GOOGLE_CLOUD_PROJECT || '').trim()) {
+    throw new CopilotApiError(
+      'Variable GOOGLE_CLOUD_PROJECT manquante pour le backend Vertex AI.',
       401,
       'API_KEY_MISSING'
     );
@@ -186,9 +320,19 @@ export async function processCopilotRequest(
   const modelsToTry = [PRIMARY_MODEL, FALLBACK_MODEL];
   const systemInstruction = buildSystemInstruction(reqBody);
   const declarations = getAllToolDeclarations();
-  let lastError: CopilotApiError | null = null;
+  const collectedErrors: CopilotApiError[] = [];
+  const attemptLogs: Array<{ model: string; status: number; code: string; durationMs: number }> = [];
 
-  for (const model of modelsToTry) {
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const model = modelsToTry[i];
+    const hasFallback = i < modelsToTry.length - 1;
+    const timeoutMs = getCopilotTimeoutMs(hasFallback);
+    const attemptStart = Date.now();
+
+    let promptTokens = 0;
+    let cachedTokens = 0;
+    let outputTokens = 0;
+
     try {
       const contents: Content[] = [
         ...(reqBody.history || []).slice(-8).map((h) => ({
@@ -203,15 +347,25 @@ export async function processCopilotRequest(
       let finalText = '';
 
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-        const res = await client.models.generateContent({
-          model,
-          contents,
-          config: {
-            systemInstruction,
-            tools: [{ functionDeclarations: declarations }],
-            thinkingConfig: { thinkingLevel: thinkingLevelFor(model) },
-          },
-        });
+        const res = await withTimeout(
+          client.models.generateContent({
+            model,
+            contents,
+            config: {
+              systemInstruction,
+              tools: [{ functionDeclarations: declarations }],
+              thinkingConfig: { thinkingLevel: thinkingLevelFor(model) },
+            },
+          }),
+          timeoutMs,
+          model
+        );
+
+        if (res.usageMetadata) {
+          promptTokens += res.usageMetadata.promptTokenCount ?? 0;
+          cachedTokens += res.usageMetadata.cachedContentTokenCount ?? 0;
+          outputTokens += res.usageMetadata.candidatesTokenCount ?? 0;
+        }
 
         const calls = res.functionCalls;
         if (!calls || calls.length === 0) {
@@ -262,6 +416,10 @@ export async function processCopilotRequest(
       }
 
       if (finalText || collectedCards.length > 0 || collectedDraft) {
+        const durationMs = Date.now() - attemptStart;
+        console.info(
+          `[DBM Copilot] OK model=${model} promptTokens=${promptTokens} cachedTokens=${cachedTokens} outputTokens=${outputTokens} durationMs=${durationMs}`
+        );
         return {
           mode: 'gemini',
           modelUsed: model,
@@ -274,18 +432,41 @@ export async function processCopilotRequest(
           draftDocument: collectedDraft,
         };
       }
+
+      const emptyErr = new CopilotApiError(
+        'DBM Copilot n’a pas pu obtenir de réponse de Gemini pour le moment.',
+        502,
+        'GEMINI_EMPTY_RESPONSE'
+      );
+      collectedErrors.push(emptyErr);
+      attemptLogs.push({
+        model,
+        status: emptyErr.statusCode,
+        code: emptyErr.code,
+        durationMs: Date.now() - attemptStart,
+      });
     } catch (err) {
       const classified = classifyGeminiError(err);
-      lastError = classified;
-      if (classified.code === 'API_KEY_INVALID' || classified.code === 'RESOURCE_EXHAUSTED') {
-        throw classified;
+      collectedErrors.push(classified);
+      attemptLogs.push({
+        model,
+        status: classified.statusCode,
+        code: classified.code,
+        durationMs: Date.now() - attemptStart,
+      });
+      if (classified.statusCode === 401 || classified.statusCode === 403) {
+        break;
       }
-      console.warn(`[DBM Copilot] Model ${model} failed (${classified.code}), trying fallback.`);
+      console.warn(
+        `[DBM Copilot] Model ${model} failed (${classified.statusCode} ${classified.code}), trying fallback.`
+      );
     }
   }
 
+  console.error('[DBM Copilot] All models failed:', JSON.stringify(attemptLogs));
+
   throw (
-    lastError ||
+    pickHighestPriorityError(collectedErrors) ||
     new CopilotApiError(
       'DBM Copilot n’a pas pu obtenir de réponse de Gemini pour le moment.',
       502,
@@ -308,12 +489,27 @@ export function createCopilotRouter(): Router {
       res.json(reply);
     } catch (err: unknown) {
       if (err instanceof CopilotApiError) {
-        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        const envelope: CopilotServerErrorPayload = {
+          kind: 'error',
+          status: err.statusCode,
+          code: err.code,
+          error: err.message,
+          retryable:
+            err.statusCode === 429 || err.statusCode === 503 || err.statusCode === 504,
+        };
+        res.status(200).json(envelope);
         return;
       }
       console.error('[DBM Copilot] Unexpected route error:', err);
       const message = err instanceof Error ? err.message : 'Erreur interne copilote';
-      res.status(500).json({ error: message, code: 'INTERNAL_ERROR' });
+      const envelope: CopilotServerErrorPayload = {
+        kind: 'error',
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        error: message,
+        retryable: true,
+      };
+      res.status(200).json(envelope);
     }
   });
 
